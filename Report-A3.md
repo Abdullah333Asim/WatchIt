@@ -6,20 +6,7 @@
 
 Our system runs behind an Envoy Proxy, which acts as a traffic director for incoming client requests.
 
-```text
-[ HTTP Clients ] ---> (Port 8080) [ Envoy Proxy ]
-[ gRPC Clients ] ---> (Port 8081) [ Envoy Proxy ]
-                                        |
-                 -------------------------------------------------
-                 |                      |                        |
-          [ Replica A ]          [ Replica B ]            [ Replica C ]
-          (Port 3000/50051)      (Port 3000/50051)        (Port 3000/50051)
-                 |                      |                        |
-                 -------------------------------------------------
-                                        |
-                             [ Shared PostgreSQL DB ]
-
-```
+<img width="900" alt="System Architecture Diagram" src="docs/images/Part A Diagram.png" />
 
 *Note: In Parts A and B, Envoy is configured to send 100% of traffic to Replica A. Replicas B and C are running but receive no traffic. In Part C, traffic is shared equally.*
 
