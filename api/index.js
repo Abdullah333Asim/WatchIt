@@ -687,6 +687,180 @@ async function fetchMovieWatchProviders(id, requestedRegion) {
     return empty;
   }
 }
+async function discoverFilteredMovies(page, filters, excludedIds) {
+  if (!TMDB_API_KEY) {
+    console.warn("TMDB_API_KEY not set, cannot run filtered discover.");
+    return [];
+  }
+  const params = new URLSearchParams({
+    api_key: TMDB_API_KEY,
+    language: "en-US",
+    include_adult: "false",
+    include_video: "false",
+    sort_by: "popularity.desc",
+    "vote_count.gte": "100"
+  });
+  let vibeGenres = null;
+  let withoutGenres = [];
+  switch (filters.vibe) {
+    case "mind-bending":
+      vibeGenres = "878|9648|53";
+      params.set("vote_average.gte", "7.0");
+      params.set("vote_count.gte", "300");
+      break;
+    case "cozy":
+      vibeGenres = "35|10751|16|10749";
+      withoutGenres = [27, 53];
+      params.set("vote_average.gte", "6.8");
+      break;
+    case "hidden-gems":
+      params.set("vote_average.gte", "7.3");
+      params.set("vote_count.gte", "60");
+      params.set("vote_count.lte", "1200");
+      params.set("sort_by", "vote_average.desc");
+      break;
+    case "adrenaline":
+      vibeGenres = "28|12|80";
+      params.set("vote_average.gte", "6.5");
+      params.set("vote_count.gte", "250");
+      break;
+    case "acclaimed":
+      params.set("vote_average.gte", "7.8");
+      params.set("vote_count.gte", "1000");
+      params.set("sort_by", "vote_average.desc");
+      break;
+  }
+  const explicitGenres = (filters.genres || []).filter((id) => Number.isInteger(id) && id > 0);
+  if (explicitGenres.length > 0) {
+    params.set("with_genres", explicitGenres.join("|"));
+    withoutGenres = withoutGenres.filter((id) => !explicitGenres.includes(id));
+  } else if (vibeGenres) {
+    params.set("with_genres", vibeGenres);
+  }
+  if (withoutGenres.length > 0) {
+    params.set("without_genres", withoutGenres.join(","));
+  }
+  switch (filters.decade) {
+    case "2020s":
+      params.set("primary_release_date.gte", "2020-01-01");
+      params.set("primary_release_date.lte", "2029-12-31");
+      break;
+    case "2010s":
+      params.set("primary_release_date.gte", "2010-01-01");
+      params.set("primary_release_date.lte", "2019-12-31");
+      break;
+    case "2000s":
+      params.set("primary_release_date.gte", "2000-01-01");
+      params.set("primary_release_date.lte", "2009-12-31");
+      break;
+    case "1990s":
+      params.set("primary_release_date.gte", "1990-01-01");
+      params.set("primary_release_date.lte", "1999-12-31");
+      break;
+    case "classic":
+      params.set("primary_release_date.lte", "1989-12-31");
+      break;
+  }
+  if (typeof filters.maxRuntime === "number" && filters.maxRuntime >= 40) {
+    params.set("with_runtime.lte", String(Math.floor(filters.maxRuntime)));
+    params.set("with_runtime.gte", "40");
+  }
+  const unseenRaw = [];
+  const seenInBatch = /* @__PURE__ */ new Set();
+  const startPage = Math.max(1, page);
+  const MAX_PAGES_TO_SCAN = 3;
+  try {
+    for (let offset = 0; offset < MAX_PAGES_TO_SCAN; offset++) {
+      const currentPage = startPage + offset;
+      params.set("page", String(currentPage));
+      const res = await fetch(`${TMDB_BASE_URL}/discover/movie?${params.toString()}`);
+      if (!res.ok) {
+        console.error("TMDB discover error", res.status, await res.text());
+        break;
+      }
+      const data = await res.json();
+      const results = Array.isArray(data?.results) ? data.results : [];
+      const totalPages = typeof data?.total_pages === "number" ? data.total_pages : currentPage;
+      for (const m of results) {
+        if (!m || !m.id || !m.poster_path) continue;
+        const idStr = m.id.toString();
+        if (excludedIds.has(idStr) || seenInBatch.has(idStr)) continue;
+        seenInBatch.add(idStr);
+        unseenRaw.push(m);
+        if (unseenRaw.length >= 12) break;
+      }
+      if (unseenRaw.length >= 5 || currentPage >= totalPages || results.length === 0) {
+        break;
+      }
+    }
+  } catch (e) {
+    console.error("Failed to discover filtered TMDB movies", e);
+  }
+  if (unseenRaw.length === 0) return [];
+  const enriched = await Promise.all(
+    unseenRaw.slice(0, 12).map(async (m) => {
+      const idStr = m.id.toString();
+      const year = m.release_date ? parseInt(m.release_date.split("-")[0], 10) || 0 : 0;
+      const genresStr = (m.genre_ids || []).map((gid) => GENRES[gid]).filter(Boolean).join(", ") || "Unknown";
+      const posterUrl = `https://image.tmdb.org/t/p/w500${m.poster_path}`;
+      const rating = m.vote_average ? parseFloat(Number(m.vote_average).toFixed(1)) : 0;
+      const synopsis = m.overview || "No synopsis available.";
+      let existing = null;
+      try {
+        existing = (await db.execute(import_drizzle_orm2.sql`SELECT id, duration, imdb_id, trailer_key FROM movies WHERE id = ${idStr}`)).rows?.[0];
+      } catch (_) {
+      }
+      let duration = existing?.duration || (filters.maxRuntime ? `${Math.min(filters.maxRuntime, 110)}m` : "120m");
+      let imdbId = existing?.imdb_id || null;
+      const trailerKey = existing?.trailer_key || null;
+      if (!existing || !existing.imdb_id) {
+        try {
+          const detailRes = await fetch(`${TMDB_BASE_URL}/movie/${encodeURIComponent(idStr)}?api_key=${TMDB_API_KEY}&language=en-US`);
+          if (detailRes.ok) {
+            const detailData = await detailRes.json();
+            if (detailData.runtime) duration = `${detailData.runtime}m`;
+            if (detailData.imdb_id) imdbId = detailData.imdb_id;
+          }
+        } catch (_) {
+        }
+      }
+      try {
+        await db.insert(movies).values({
+          id: idStr,
+          title: m.title,
+          year,
+          genre: genresStr,
+          duration,
+          synopsis,
+          posterUrl,
+          rating,
+          imdbId
+        }).onConflictDoUpdate({
+          target: movies.id,
+          set: {
+            imdbId: imdbId || import_drizzle_orm2.sql`movies.imdb_id`,
+            duration,
+            rating
+          }
+        });
+      } catch (_) {
+      }
+      return {
+        id: idStr,
+        title: m.title,
+        year,
+        genre: genresStr,
+        duration,
+        synopsis,
+        poster_url: posterUrl,
+        rating,
+        imdb_id: imdbId,
+        trailer_key: trailerKey
+      };
+    })
+  );
+  return enriched;
+}
 
 // app.ts
 var import_bcryptjs = __toESM(require("bcryptjs"));
@@ -868,7 +1042,42 @@ function createApp() {
   app2.get("/api/movies", requireAuth, async (req, res) => {
     const userId = req.user.uid;
     const page = parseInt(req.query.page) || 1;
+    const VALID_VIBES = /* @__PURE__ */ new Set(["mind-bending", "cozy", "hidden-gems", "adrenaline", "acclaimed"]);
+    const VALID_DECADES = /* @__PURE__ */ new Set(["2020s", "2010s", "2000s", "1990s", "classic"]);
+    const rawVibe = typeof req.query.vibe === "string" ? req.query.vibe.trim().toLowerCase() : "";
+    const vibe = VALID_VIBES.has(rawVibe) ? rawVibe : void 0;
+    const rawGenres = typeof req.query.genres === "string" ? req.query.genres.trim() : "";
+    const genres = rawGenres ? Array.from(
+      new Set(
+        rawGenres.split(",").map((g) => parseInt(g.trim(), 10)).filter((id) => Number.isInteger(id) && id > 0)
+      )
+    ) : [];
+    const rawDecade = typeof req.query.decade === "string" ? req.query.decade.trim().toLowerCase() : "";
+    const decade = VALID_DECADES.has(rawDecade) ? rawDecade : void 0;
+    const parsedMaxRuntime = typeof req.query.maxRuntime === "string" ? parseInt(req.query.maxRuntime, 10) : NaN;
+    const maxRuntime = Number.isInteger(parsedMaxRuntime) && parsedMaxRuntime >= 40 && parsedMaxRuntime <= 400 ? parsedMaxRuntime : void 0;
+    const hasFilters = Boolean(vibe || genres.length > 0 || decade || maxRuntime !== void 0);
     try {
+      if (hasFilters) {
+        const excludedResult = await db.execute(import_drizzle_orm3.sql`
+          SELECT movie_id FROM swipes
+          WHERE user_id = ${userId}
+          AND (
+            action IN ('Watched', 'Watchlist', 'Not Interested')
+            OR (action IN ('Pass', 'Not Watched') AND timestamp > NOW() - INTERVAL '7 days')
+          )
+        `);
+        const excludedRows = excludedResult.rows || excludedResult;
+        const excludedIds = new Set(excludedRows.map((r) => String(r.movie_id)));
+        const filters = {
+          ...vibe ? { vibe } : {},
+          ...genres.length > 0 ? { genres } : {},
+          ...decade ? { decade } : {},
+          ...maxRuntime !== void 0 ? { maxRuntime } : {}
+        };
+        const discovered = await discoverFilteredMovies(page, filters, excludedIds);
+        return res.json(discovered);
+      }
       await loadPopularMovies(page);
       let moviesResult = await db.execute(import_drizzle_orm3.sql`
         SELECT * FROM movies 

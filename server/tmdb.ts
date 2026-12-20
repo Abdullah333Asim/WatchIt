@@ -380,3 +380,217 @@ export async function fetchMovieWatchProviders(id: string, requestedRegion: stri
   }
 }
 
+export type DiscoverVibe = 'mind-bending' | 'cozy' | 'hidden-gems' | 'adrenaline' | 'acclaimed';
+export type DiscoverDecade = '2020s' | '2010s' | '2000s' | '1990s' | 'classic';
+
+export interface MovieDiscoverFilters {
+  vibe?: DiscoverVibe;
+  genres?: number[];
+  decade?: DiscoverDecade;
+  maxRuntime?: number;
+}
+
+export async function discoverFilteredMovies(
+  page: number,
+  filters: MovieDiscoverFilters,
+  excludedIds: Set<string>
+): Promise<any[]> {
+  if (!TMDB_API_KEY) {
+    console.warn("TMDB_API_KEY not set, cannot run filtered discover.");
+    return [];
+  }
+
+  const params = new URLSearchParams({
+    api_key: TMDB_API_KEY,
+    language: 'en-US',
+    include_adult: 'false',
+    include_video: 'false',
+    sort_by: 'popularity.desc',
+    'vote_count.gte': '100',
+  });
+
+  // Vibe preset mapping
+  let vibeGenres: string | null = null;
+  let withoutGenres: number[] = [];
+
+  switch (filters.vibe) {
+    case 'mind-bending':
+      vibeGenres = '878|9648|53';
+      params.set('vote_average.gte', '7.0');
+      params.set('vote_count.gte', '300');
+      break;
+    case 'cozy':
+      vibeGenres = '35|10751|16|10749';
+      withoutGenres = [27, 53];
+      params.set('vote_average.gte', '6.8');
+      break;
+    case 'hidden-gems':
+      params.set('vote_average.gte', '7.3');
+      params.set('vote_count.gte', '60');
+      params.set('vote_count.lte', '1200');
+      params.set('sort_by', 'vote_average.desc');
+      break;
+    case 'adrenaline':
+      vibeGenres = '28|12|80';
+      params.set('vote_average.gte', '6.5');
+      params.set('vote_count.gte', '250');
+      break;
+    case 'acclaimed':
+      params.set('vote_average.gte', '7.8');
+      params.set('vote_count.gte', '1000');
+      params.set('sort_by', 'vote_average.desc');
+      break;
+  }
+
+  // Genre mapping: explicit genres take priority cleanly (pipe OR-logic) so vibe + genre combos never yield empty intersections
+  const explicitGenres = (filters.genres || []).filter((id) => Number.isInteger(id) && id > 0);
+  if (explicitGenres.length > 0) {
+    params.set('with_genres', explicitGenres.join('|'));
+    // Remove any explicitly requested genre from vibe's without_genres so TMDB doesn't contradict itself
+    withoutGenres = withoutGenres.filter((id) => !explicitGenres.includes(id));
+  } else if (vibeGenres) {
+    params.set('with_genres', vibeGenres);
+  }
+
+  if (withoutGenres.length > 0) {
+    params.set('without_genres', withoutGenres.join(','));
+  }
+
+  // Decade mapping
+  switch (filters.decade) {
+    case '2020s':
+      params.set('primary_release_date.gte', '2020-01-01');
+      params.set('primary_release_date.lte', '2029-12-31');
+      break;
+    case '2010s':
+      params.set('primary_release_date.gte', '2010-01-01');
+      params.set('primary_release_date.lte', '2019-12-31');
+      break;
+    case '2000s':
+      params.set('primary_release_date.gte', '2000-01-01');
+      params.set('primary_release_date.lte', '2009-12-31');
+      break;
+    case '1990s':
+      params.set('primary_release_date.gte', '1990-01-01');
+      params.set('primary_release_date.lte', '1999-12-31');
+      break;
+    case 'classic':
+      params.set('primary_release_date.lte', '1989-12-31');
+      break;
+  }
+
+  // Max runtime mapping (plus minimum 40m floor to avoid short clips)
+  if (typeof filters.maxRuntime === 'number' && filters.maxRuntime >= 40) {
+    params.set('with_runtime.lte', String(Math.floor(filters.maxRuntime)));
+    params.set('with_runtime.gte', '40');
+  }
+
+  // Loop up to 3 TMDB pages if fewer than 5 unseen movies survive swiped/cooldown exclusions
+  const unseenRaw: any[] = [];
+  const seenInBatch = new Set<string>();
+  const startPage = Math.max(1, page);
+  const MAX_PAGES_TO_SCAN = 3;
+
+  try {
+    for (let offset = 0; offset < MAX_PAGES_TO_SCAN; offset++) {
+      const currentPage = startPage + offset;
+      params.set('page', String(currentPage));
+
+      const res = await fetch(`${TMDB_BASE_URL}/discover/movie?${params.toString()}`);
+      if (!res.ok) {
+        console.error("TMDB discover error", res.status, await res.text());
+        break;
+      }
+
+      const data = await res.json();
+      const results = Array.isArray(data?.results) ? data.results : [];
+      const totalPages = typeof data?.total_pages === 'number' ? data.total_pages : currentPage;
+
+      for (const m of results) {
+        if (!m || !m.id || !m.poster_path) continue;
+        const idStr = m.id.toString();
+        if (excludedIds.has(idStr) || seenInBatch.has(idStr)) continue;
+        seenInBatch.add(idStr);
+        unseenRaw.push(m);
+        if (unseenRaw.length >= 12) break;
+      }
+
+      if (unseenRaw.length >= 5 || currentPage >= totalPages || results.length === 0) {
+        break;
+      }
+    }
+  } catch (e) {
+    console.error("Failed to discover filtered TMDB movies", e);
+  }
+
+  if (unseenRaw.length === 0) return [];
+
+  // Enrich and upsert into `movies` so foreign keys on `swipes` always resolve cleanly
+  const enriched = await Promise.all(
+    unseenRaw.slice(0, 12).map(async (m: any) => {
+      const idStr = m.id.toString();
+      const year = m.release_date ? parseInt(m.release_date.split('-')[0], 10) || 0 : 0;
+      const genresStr = (m.genre_ids || []).map((gid: number) => GENRES[gid]).filter(Boolean).join(', ') || 'Unknown';
+      const posterUrl = `https://image.tmdb.org/t/p/w500${m.poster_path}`;
+      const rating = m.vote_average ? parseFloat(Number(m.vote_average).toFixed(1)) : 0;
+      const synopsis = m.overview || 'No synopsis available.';
+
+      let existing: any = null;
+      try {
+        existing = (await db.execute(sql`SELECT id, duration, imdb_id, trailer_key FROM movies WHERE id = ${idStr}`)).rows?.[0] as any;
+      } catch (_) {}
+
+      let duration: string = existing?.duration || (filters.maxRuntime ? `${Math.min(filters.maxRuntime, 110)}m` : '120m');
+      let imdbId: string | null = existing?.imdb_id || null;
+      const trailerKey: string | null = existing?.trailer_key || null;
+
+      if (!existing || !existing.imdb_id) {
+        try {
+          const detailRes = await fetch(`${TMDB_BASE_URL}/movie/${encodeURIComponent(idStr)}?api_key=${TMDB_API_KEY}&language=en-US`);
+          if (detailRes.ok) {
+            const detailData = await detailRes.json();
+            if (detailData.runtime) duration = `${detailData.runtime}m`;
+            if (detailData.imdb_id) imdbId = detailData.imdb_id;
+          }
+        } catch (_) {}
+      }
+
+      try {
+        await db.insert(movies).values({
+          id: idStr,
+          title: m.title,
+          year,
+          genre: genresStr,
+          duration,
+          synopsis,
+          posterUrl,
+          rating,
+          imdbId,
+        }).onConflictDoUpdate({
+          target: movies.id,
+          set: {
+            imdbId: imdbId || sql`movies.imdb_id`,
+            duration,
+            rating,
+          },
+        });
+      } catch (_) {}
+
+      return {
+        id: idStr,
+        title: m.title,
+        year,
+        genre: genresStr,
+        duration,
+        synopsis,
+        poster_url: posterUrl,
+        rating,
+        imdb_id: imdbId,
+        trailer_key: trailerKey,
+      };
+    })
+  );
+
+  return enriched;
+}
+

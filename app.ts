@@ -6,7 +6,7 @@ import { eq, and, sql, desc } from "drizzle-orm";
 import { getRecommendations } from "./server/gemini";
 import { randomUUID } from "crypto";
 import { requireAuth, AuthRequest } from "./server/middleware";
-import { loadPopularMovies, searchMovieAndSave, fetchMovieTrailer, fetchMovieCredits, fetchMovieWatchProviders } from "./server/tmdb";
+import { loadPopularMovies, searchMovieAndSave, fetchMovieTrailer, fetchMovieCredits, fetchMovieWatchProviders, discoverFilteredMovies, DiscoverVibe, DiscoverDecade, MovieDiscoverFilters } from "./server/tmdb";
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
 
@@ -220,7 +220,58 @@ export function createApp() {
     const userId = (req as AuthRequest).user!.uid;
     const page = parseInt(req.query.page as string) || 1;
 
+    const VALID_VIBES = new Set<DiscoverVibe>(['mind-bending', 'cozy', 'hidden-gems', 'adrenaline', 'acclaimed']);
+    const VALID_DECADES = new Set<DiscoverDecade>(['2020s', '2010s', '2000s', '1990s', 'classic']);
+
+    const rawVibe = typeof req.query.vibe === 'string' ? req.query.vibe.trim().toLowerCase() : '';
+    const vibe = VALID_VIBES.has(rawVibe as DiscoverVibe) ? (rawVibe as DiscoverVibe) : undefined;
+
+    const rawGenres = typeof req.query.genres === 'string' ? req.query.genres.trim() : '';
+    const genres = rawGenres
+      ? Array.from(
+          new Set(
+            rawGenres
+              .split(',')
+              .map((g) => parseInt(g.trim(), 10))
+              .filter((id) => Number.isInteger(id) && id > 0)
+          )
+        )
+      : [];
+
+    const rawDecade = typeof req.query.decade === 'string' ? req.query.decade.trim().toLowerCase() : '';
+    const decade = VALID_DECADES.has(rawDecade as DiscoverDecade) ? (rawDecade as DiscoverDecade) : undefined;
+
+    const parsedMaxRuntime = typeof req.query.maxRuntime === 'string' ? parseInt(req.query.maxRuntime, 10) : NaN;
+    const maxRuntime = Number.isInteger(parsedMaxRuntime) && parsedMaxRuntime >= 40 && parsedMaxRuntime <= 400
+      ? parsedMaxRuntime
+      : undefined;
+
+    const hasFilters = Boolean(vibe || genres.length > 0 || decade || maxRuntime !== undefined);
+
     try {
+      if (hasFilters) {
+        const excludedResult = await db.execute(sql`
+          SELECT movie_id FROM swipes
+          WHERE user_id = ${userId}
+          AND (
+            action IN ('Watched', 'Watchlist', 'Not Interested')
+            OR (action IN ('Pass', 'Not Watched') AND timestamp > NOW() - INTERVAL '7 days')
+          )
+        `);
+        const excludedRows = (excludedResult.rows || excludedResult) as any[];
+        const excludedIds = new Set<string>(excludedRows.map((r) => String(r.movie_id)));
+
+        const filters: MovieDiscoverFilters = {
+          ...(vibe ? { vibe } : {}),
+          ...(genres.length > 0 ? { genres } : {}),
+          ...(decade ? { decade } : {}),
+          ...(maxRuntime !== undefined ? { maxRuntime } : {}),
+        };
+
+        const discovered = await discoverFilteredMovies(page, filters, excludedIds);
+        return res.json(discovered);
+      }
+
       await loadPopularMovies(page);
 
       // Smart Cooldown: Exclude Watched, Watchlist, Not Interested permanently,

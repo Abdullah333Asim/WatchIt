@@ -1,10 +1,18 @@
 import { useState, useEffect, useRef, useCallback } from "react";
 import { motion, useMotionValue, useTransform, useAnimation, AnimatePresence, useReducedMotion } from "motion/react";
-import { Star, ArrowLeft, ArrowRight, ArrowUp, ArrowDown, X, RotateCcw, Play } from "lucide-react";
+import { Star, ArrowLeft, ArrowRight, ArrowUp, ArrowDown, X, RotateCcw, Play, SlidersHorizontal } from "lucide-react";
+import { onAuthStateChanged, type User } from "firebase/auth";
 import { extractDominantColor } from "../lib/color";
 import { fetchWithUser } from "../lib/api";
+import { auth } from "../lib/firebase";
 import { usePageMetaOverride } from "../hooks/usePageMeta";
 import WatchProviders from "./WatchProviders";
+import SwipeFiltersModal, {
+  SwipeFilters,
+  DEFAULT_SWIPE_FILTERS,
+  countActiveSwipeFilters,
+  buildMoviesQueryUrl,
+} from "./SwipeFiltersModal";
 interface Movie {
   id: string;
   title: string;
@@ -29,53 +37,113 @@ interface SwipeHistoryEntry {
 
 const MAX_UNDO_HISTORY = 15;
 
+const getFiltersKey = (filters: SwipeFilters): string =>
+  JSON.stringify({
+    vibe: filters.vibe,
+    genres: [...filters.genres].sort((a, b) => a - b),
+    decade: filters.decade,
+    maxRuntime: filters.maxRuntime,
+  });
+
+const getAuthKey = (user: User | null): string | null => {
+  if (user?.uid) return `firebase:${user.uid}`;
+  if (typeof window !== "undefined") {
+    const guestToken = localStorage.getItem("guest_token");
+    if (guestToken) return `guest:${guestToken}`;
+  }
+  return null;
+};
+
 let cachedMovies: Movie[] = [];
 let cachedCurrentIndex: number = 0;
 let cachedPage: number = 1;
-let initialFetched: boolean = false;
+let cachedLastFetchedPage: number = 0;
 let cachedSwipeHistory: SwipeHistoryEntry[] = [];
+let cachedFilters: SwipeFilters = { ...DEFAULT_SWIPE_FILTERS, genres: [] };
+let cachedFilterKey: string = getFiltersKey(DEFAULT_SWIPE_FILTERS);
+let cachedAuthKey: string | null = null;
+let cachedExhausted: boolean = false;
 const cachedInFlightSwipes = new Map<string, Promise<any>>();
 
-const preloadMovies = async () => {
-  if (initialFetched) return;
-  try {
-    const res = await fetchWithUser(`/api/movies?page=${cachedPage}`);
-    if (!res.ok) return;
-    const data = await res.json();
-    if (!Array.isArray(data)) return;
-    const existingIds = new Set(cachedMovies.map(m => m.id));
-    const newMovies: Movie[] = [];
-    for (const m of data) {
-      if (!existingIds.has(m.id)) {
-        newMovies.push(m);
-        existingIds.add(m.id);
-      }
-    }
-    cachedMovies = [...cachedMovies, ...newMovies];
-    initialFetched = true;
-  } catch (err) {
-    console.error("Preload movies error:", err);
-  }
-};
+const areFiltersEqual = (a: SwipeFilters, b: SwipeFilters) =>
+  a.vibe === b.vibe &&
+  a.decade === b.decade &&
+  a.maxRuntime === b.maxRuntime &&
+  a.genres.length === b.genres.length &&
+  a.genres.every((g, idx) => g === b.genres[idx]);
 
 export default function SwipeView({ onColorExtracted }: { onColorExtracted: (color: string) => void }) {
-  const [movies, setMovies] = useState<Movie[]>(cachedMovies);
-  const [currentIndex, setCurrentIndex] = useState(cachedCurrentIndex);
-  const [loading, setLoading] = useState(!initialFetched && cachedMovies.length === 0);
-  const [page, setPage] = useState(cachedPage);
+  const initialAuthKey = getAuthKey(auth.currentUser);
+  const initialFilterKey = getFiltersKey(cachedFilters);
+  const hasInitialCache =
+    cachedMovies.length > 0 &&
+    cachedFilterKey === initialFilterKey &&
+    cachedAuthKey !== null &&
+    cachedAuthKey === initialAuthKey;
+
+  const [authUserKey, setAuthUserKey] = useState<string | null>(initialAuthKey);
+  const [authResolved, setAuthResolved] = useState<boolean>(initialAuthKey !== null);
+  const [movies, setMovies] = useState<Movie[]>(() => (hasInitialCache ? cachedMovies : []));
+  const [currentIndex, setCurrentIndex] = useState(() => (hasInitialCache ? cachedCurrentIndex : 0));
+  const [loading, setLoading] = useState(() => !hasInitialCache);
+  const [fetchError, setFetchError] = useState<string | null>(null);
+  const [page, setPage] = useState(() => (hasInitialCache ? cachedPage : 1));
+  const [reloadNonce, setReloadNonce] = useState(0);
   const [selectedMovie, setSelectedMovie] = useState<Movie | null>(null);
   const [isFetching, setIsFetching] = useState(false);
   const [currentTrailerKey, setCurrentTrailerKey] = useState<string | null>(null);
   const [activeTrailerKey, setActiveTrailerKey] = useState<string | null>(null);
-  const [swipeHistory, setSwipeHistory] = useState<SwipeHistoryEntry[]>(cachedSwipeHistory);
+  const [swipeHistory, setSwipeHistory] = useState<SwipeHistoryEntry[]>(() =>
+    hasInitialCache ? cachedSwipeHistory : []
+  );
   const [rewindCard, setRewindCard] = useState<{ movieId: string; action: SwipeAction } | null>(null);
   const [undoToast, setUndoToast] = useState<{ id: number; title: string } | null>(null);
+  const [activeFilters, setActiveFilters] = useState<SwipeFilters>(() => ({
+    ...cachedFilters,
+    genres: [...cachedFilters.genres],
+  }));
+  const [isFilterOpen, setIsFilterOpen] = useState(false);
+  const [isExhausted, setIsExhausted] = useState(() => (hasInitialCache ? cachedExhausted : false));
 
   const inFlightSwipesRef = useRef<Map<string, Promise<any>>>(cachedInFlightSwipes);
+  const moviesRef = useRef<Movie[]>(movies);
   const swipeHistoryRef = useRef<SwipeHistoryEntry[]>(swipeHistory);
   const currentIndexRef = useRef<number>(currentIndex);
+  const activeFiltersRef = useRef<SwipeFilters>(activeFilters);
   const isSwipingRef = useRef<boolean>(false);
   const undoToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const fetchRequestIdRef = useRef<number>(0);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const isFetchingRef = useRef<boolean>(false);
+  const lastFetchedPageRef = useRef<number>(hasInitialCache ? cachedLastFetchedPage : 0);
+
+  useEffect(() => {
+    const syncAuth = (user: User | null) => {
+      const nextKey = getAuthKey(user);
+      setAuthUserKey(nextKey);
+      setAuthResolved(true);
+    };
+    const currentKey = getAuthKey(auth.currentUser);
+    if (currentKey !== null) {
+      setAuthUserKey(currentKey);
+      setAuthResolved(true);
+    }
+    const unsubscribe = onAuthStateChanged(auth, syncAuth);
+    return unsubscribe;
+  }, []);
+
+  useEffect(() => {
+    moviesRef.current = movies;
+  }, [movies]);
+
+  useEffect(() => {
+    activeFiltersRef.current = activeFilters;
+    cachedFilters = { ...activeFilters, genres: [...activeFilters.genres] };
+  }, [activeFilters]);
+
+  useEffect(() => {
+    cachedExhausted = isExhausted;
+  }, [isExhausted]);
 
   useEffect(() => {
     swipeHistoryRef.current = swipeHistory;
@@ -169,64 +237,235 @@ export default function SwipeView({ onColorExtracted }: { onColorExtracted: (col
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [selectedMovie, activeTrailerKey]);
 
-  const isFetchingRef = useRef(false);
+  const activeFilterKey = getFiltersKey(activeFilters);
 
-  const fetchMovies = (pageNum: number) => {
-    if (isFetchingRef.current) return;
-    isFetchingRef.current = true;
-    setIsFetching(true);
-    fetchWithUser(`/api/movies?page=${pageNum}`)
-      .then(res => {
-        if (!res.ok) {
-          throw new Error(`Failed to fetch movies (${res.status})`);
-        }
-        return res.json();
-      })
-      .then(data => {
-        if (!Array.isArray(data)) {
-          console.warn("Unexpected movies payload:", data);
-          return;
-        }
-        setMovies(prev => {
-          const existingIds = new Set(prev.map(m => m.id));
-          const newMovies: Movie[] = [];
-          for (const m of data) {
-            if (!existingIds.has(m.id)) {
-              newMovies.push(m);
-              existingIds.add(m.id);
-            }
-          }
-          const updatedMovies = [...prev, ...newMovies];
-          cachedMovies = updatedMovies;
-          return updatedMovies;
-        });
-        setLoading(false);
-        initialFetched = true;
-      })
-      .catch(err => {
-        console.error("Failed to fetch movies batch:", err);
-        setLoading(false);
-      })
-      .finally(() => {
-        isFetchingRef.current = false;
-        setIsFetching(false);
-      });
-  };
+  const handleApplyFilters = useCallback((nextFilters: SwipeFilters) => {
+    const normalized: SwipeFilters = {
+      vibe: nextFilters.vibe,
+      genres: [...nextFilters.genres].sort((a, b) => a - b),
+      decade: nextFilters.decade,
+      maxRuntime: nextFilters.maxRuntime,
+    };
 
-  const lastFetchedPage = useRef(initialFetched ? cachedPage : 0);
+    const currentNormalized: SwipeFilters = {
+      ...activeFiltersRef.current,
+      genres: [...activeFiltersRef.current.genres].sort((a, b) => a - b),
+    };
+
+    if (
+      areFiltersEqual(normalized, currentNormalized) &&
+      !cachedExhausted &&
+      cachedMovies.length > 0 &&
+      !fetchError
+    ) {
+      return;
+    }
+
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+    fetchRequestIdRef.current += 1;
+    isFetchingRef.current = false;
+
+    activeFiltersRef.current = normalized;
+    cachedFilters = { ...normalized, genres: [...normalized.genres] };
+    setActiveFilters(normalized);
+
+    moviesRef.current = [];
+    cachedMovies = [];
+    setMovies([]);
+    cachedCurrentIndex = 0;
+    currentIndexRef.current = 0;
+    setCurrentIndex(0);
+    cachedSwipeHistory = [];
+    swipeHistoryRef.current = [];
+    setSwipeHistory([]);
+    setRewindCard(null);
+    cachedExhausted = false;
+    setIsExhausted(false);
+    setFetchError(null);
+    setLoading(true);
+
+    cachedPage = 1;
+    cachedLastFetchedPage = 0;
+    lastFetchedPageRef.current = 0;
+    setPage(1);
+    setReloadNonce((n) => n + 1);
+  }, [fetchError]);
+
+  const handleResetFilters = useCallback(() => {
+    handleApplyFilters({ ...DEFAULT_SWIPE_FILTERS, genres: [] });
+  }, [handleApplyFilters]);
+
+  const handleRetryFetch = useCallback(() => {
+    setFetchError(null);
+    cachedExhausted = false;
+    setIsExhausted(false);
+    setLoading(true);
+    setReloadNonce((n) => n + 1);
+  }, []);
 
   useEffect(() => {
     cachedCurrentIndex = currentIndex;
   }, [currentIndex]);
 
   useEffect(() => {
-    cachedPage = page;
-    if (page === lastFetchedPage.current) {
+    // Wait until authentication is hydrated before requesting /api/movies
+    if (!authUserKey) {
+      if (authResolved) {
+        setLoading(false);
+        setFetchError("Sign in to discover movies.");
+      }
       return;
     }
-    lastFetchedPage.current = page;
-    fetchMovies(page);
-  }, [page]);
+
+    // Invalidate module-level deck cache if the signed-in user changed in-session
+    if (cachedAuthKey !== null && cachedAuthKey !== authUserKey) {
+      cachedAuthKey = null;
+      moviesRef.current = [];
+      cachedMovies = [];
+      cachedCurrentIndex = 0;
+      currentIndexRef.current = 0;
+      cachedPage = 1;
+      cachedLastFetchedPage = 0;
+      lastFetchedPageRef.current = 0;
+      cachedSwipeHistory = [];
+      swipeHistoryRef.current = [];
+      cachedExhausted = false;
+      setMovies([]);
+      setCurrentIndex(0);
+      setSwipeHistory([]);
+      setRewindCard(null);
+      setIsExhausted(false);
+      setFetchError(null);
+      if (page !== 1) {
+        setPage(1);
+        return;
+      }
+    }
+
+    // Only skip the fetch if real movies are already cached for this exact user + filter key + page
+    const hasCachedDeckForCurrentQuery =
+      moviesRef.current.length > 0 &&
+      cachedMovies.length > 0 &&
+      cachedAuthKey === authUserKey &&
+      cachedFilterKey === activeFilterKey;
+
+    if (hasCachedDeckForCurrentQuery && page <= lastFetchedPageRef.current) {
+      setLoading(false);
+      setIsFetching(false);
+      isFetchingRef.current = false;
+      return;
+    }
+
+    const shouldReplace = !hasCachedDeckForCurrentQuery || page === 1;
+    abortControllerRef.current?.abort();
+
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    const requestId = ++fetchRequestIdRef.current;
+
+    isFetchingRef.current = true;
+    setIsFetching(true);
+    setFetchError(null);
+    if (shouldReplace || moviesRef.current.length === 0) {
+      setLoading(true);
+    }
+
+    const url = buildMoviesQueryUrl(page, activeFiltersRef.current);
+
+    fetchWithUser(url, { signal: controller.signal })
+      .then((res) => {
+        if (!res.ok) {
+          throw new Error(`Failed to fetch movies (${res.status})`);
+        }
+        return res.json();
+      })
+      .then((data) => {
+        if (controller.signal.aborted || requestId !== fetchRequestIdRef.current) return;
+        if (!Array.isArray(data)) {
+          throw new Error("Unexpected movies payload");
+        }
+
+        if (shouldReplace) {
+          const seen = new Set<string>();
+          const uniqueMovies: Movie[] = [];
+          for (const m of data) {
+            if (m?.id && !seen.has(m.id)) {
+              seen.add(m.id);
+              uniqueMovies.push(m);
+            }
+          }
+          moviesRef.current = uniqueMovies;
+          cachedMovies = uniqueMovies;
+          cachedFilterKey = activeFilterKey;
+          cachedAuthKey = authUserKey;
+          setMovies(uniqueMovies);
+
+          const exhausted = uniqueMovies.length === 0;
+          cachedExhausted = exhausted;
+          setIsExhausted(exhausted);
+
+          if (uniqueMovies.length > 0) {
+            lastFetchedPageRef.current = page;
+            cachedLastFetchedPage = page;
+            cachedPage = page;
+          }
+        } else {
+          const existingIds = new Set(moviesRef.current.map((m) => m.id));
+          const newMovies: Movie[] = [];
+          for (const m of data) {
+            if (m?.id && !existingIds.has(m.id)) {
+              newMovies.push(m);
+              existingIds.add(m.id);
+            }
+          }
+          const updatedMovies = [...moviesRef.current, ...newMovies];
+          moviesRef.current = updatedMovies;
+          cachedMovies = updatedMovies;
+          cachedFilterKey = activeFilterKey;
+          cachedAuthKey = authUserKey;
+          setMovies(updatedMovies);
+
+          if (data.length === 0 || newMovies.length === 0) {
+            cachedExhausted = true;
+            setIsExhausted(true);
+          }
+
+          lastFetchedPageRef.current = Math.max(lastFetchedPageRef.current, page);
+          cachedLastFetchedPage = lastFetchedPageRef.current;
+          cachedPage = page;
+        }
+
+        setFetchError(null);
+      })
+      .catch((err) => {
+        if (
+          controller.signal.aborted ||
+          err?.name === "AbortError" ||
+          requestId !== fetchRequestIdRef.current
+        ) {
+          return;
+        }
+        console.error("Failed to fetch movies batch:", err);
+        setFetchError("Couldn't load movies right now. Please try again.");
+      })
+      .finally(() => {
+        if (requestId === fetchRequestIdRef.current) {
+          isFetchingRef.current = false;
+          setIsFetching(false);
+          setLoading(false);
+        }
+      });
+
+    return () => {
+      fetchRequestIdRef.current += 1;
+      controller.abort();
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+      }
+      isFetchingRef.current = false;
+    };
+  }, [page, activeFilterKey, authUserKey, authResolved, reloadNonce]);
 
   const enqueueSwipeMutation = useCallback((movieId: string, task: () => Promise<any>) => {
     const prev = inFlightSwipesRef.current.get(movieId) ?? Promise.resolve();
@@ -295,10 +534,10 @@ export default function SwipeView({ onColorExtracted }: { onColorExtracted: (col
     setCurrentIndex(nextIdx);
 
     // Pre-fetch next batch of movies when 6 or fewer cards remain in queue
-    if (movies.length - nextIdx <= 6 && !isFetchingRef.current) {
+    if (movies.length - nextIdx <= 6 && !isFetchingRef.current && !cachedExhausted && !fetchError) {
       setPage(p => p + 1);
     }
-  }, [movies, enqueueSwipeMutation]);
+  }, [movies, enqueueSwipeMutation, fetchError]);
 
   const handleUndo = useCallback(() => {
     if (isSwipingRef.current) return;
@@ -345,7 +584,7 @@ export default function SwipeView({ onColorExtracted }: { onColorExtracted: (col
   // Keyboard shortcuts for Undo: Z / Ctrl+Z / Cmd+Z / Backspace
   useEffect(() => {
     const handleUndoKeyDown = (e: KeyboardEvent) => {
-      if (selectedMovie || activeTrailerKey) return;
+      if (selectedMovie || activeTrailerKey || isFilterOpen) return;
       if (isSwipingRef.current) return;
       if (
         e.target instanceof HTMLInputElement ||
@@ -367,20 +606,31 @@ export default function SwipeView({ onColorExtracted }: { onColorExtracted: (col
 
     window.addEventListener('keydown', handleUndoKeyDown);
     return () => window.removeEventListener('keydown', handleUndoKeyDown);
-  }, [selectedMovie, activeTrailerKey, handleUndo]);
+  }, [selectedMovie, activeTrailerKey, isFilterOpen, handleUndo]);
 
   const stackMovies = movies.slice(currentIndex, currentIndex + 3);
   const canUndo = swipeHistory.length > 0;
+  const activeFilterCount = countActiveSwipeFilters(activeFilters);
+  const hasActiveFilters = activeFilterCount > 0;
 
-  // Automatically request next batch if stack runs empty and not currently fetching
+  // Automatically request next batch if stack runs empty after consuming loaded cards
   useEffect(() => {
-    if (!loading && !isFetching && stackMovies.length === 0) {
+    if (
+      authUserKey &&
+      !loading &&
+      !isFetching &&
+      !isExhausted &&
+      !fetchError &&
+      movies.length > 0 &&
+      stackMovies.length === 0
+    ) {
       setPage(p => p + 1);
     }
-  }, [stackMovies.length, loading, isFetching]);
+  }, [authUserKey, movies.length, stackMovies.length, loading, isFetching, isExhausted, fetchError]);
 
   const isLoadingDeck = loading || (stackMovies.length === 0 && isFetching);
-  const isEmptyDeck = !isLoadingDeck && stackMovies.length === 0;
+  const isErrorDeck = !isLoadingDeck && stackMovies.length === 0 && Boolean(fetchError);
+  const isEmptyDeck = !isLoadingDeck && !isErrorDeck && stackMovies.length === 0;
 
   return (
     <div className="relative max-w-md mx-auto px-6 pt-2 h-[calc(100dvh-160px-env(safe-area-inset-top)-env(safe-area-inset-bottom))] md:h-[calc(100dvh-168px)] flex flex-col justify-between overflow-visible">
@@ -447,15 +697,37 @@ export default function SwipeView({ onColorExtracted }: { onColorExtracted: (col
         </div>
       </div>
 
-      {/* Top Row: Mobile Swipe-Up Hint + Top-Right Circular Rewind Button */}
-      <div className="relative flex items-center justify-between md:justify-end gap-2 mb-2 shrink-0 min-h-[40px]">
-        {!isLoadingDeck && !isEmptyDeck ? (
-          <div className="flex-1 min-w-0 flex justify-start sm:justify-center items-center gap-1.5 text-white/50 text-[11px] font-bold uppercase tracking-wider animate-pulse md:hidden sm:pl-10">
+      {/* Top Row: Left Filter Button + Mobile Swipe-Up Hint + Right Rewind Button */}
+      <div className="relative flex items-center justify-between gap-2 mb-2 shrink-0 min-h-[40px]">
+        <button
+          type="button"
+          onClick={() => setIsFilterOpen(true)}
+          aria-label={hasActiveFilters ? `Filters (${activeFilterCount} active)` : "Open swipe filters"}
+          title={hasActiveFilters ? `Filters (${activeFilterCount} active)` : "Filter swipe deck"}
+          className={`relative w-10 h-10 sm:w-11 sm:h-11 rounded-full backdrop-blur-md flex items-center justify-center shadow-lg transition-all shrink-0 cursor-pointer active:scale-95 focus-visible:outline-2 focus-visible:outline-white/70 focus-visible:outline-offset-2 border ${
+            hasActiveFilters
+              ? "bg-white/15 hover:bg-white/20 border-white/25 text-white"
+              : "bg-white/5 hover:bg-white/15 border-white/10 text-white/85 hover:text-white"
+          }`}
+        >
+          <SlidersHorizontal className="w-4 h-4 sm:w-[18px] sm:h-[18px]" aria-hidden="true" />
+          {hasActiveFilters && (
+            <span
+              className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-white text-black text-[10px] font-semibold flex items-center justify-center shadow-md"
+              aria-hidden="true"
+            >
+              {activeFilterCount}
+            </span>
+          )}
+        </button>
+
+        {!isLoadingDeck && !isErrorDeck && !isEmptyDeck ? (
+          <div className="flex-1 min-w-0 flex justify-center items-center gap-1.5 text-white/50 text-[11px] font-bold uppercase tracking-wider animate-pulse md:hidden">
             <ArrowUp className="w-3.5 h-3.5 animate-bounce shrink-0" aria-hidden="true" />
-            <span className="truncate">Swipe up to add to watchlist</span>
+            <span className="truncate">Swipe up for watchlist</span>
           </div>
         ) : (
-          <div className="flex-1 md:hidden" />
+          <div className="flex-1" />
         )}
 
         <button
@@ -481,43 +753,89 @@ export default function SwipeView({ onColorExtracted }: { onColorExtracted: (col
             transition={{ repeat: Infinity, duration: 2, ease: "linear" }}
             className="w-12 h-12 border-4 border-white/10 border-t-[#c9c6c5] rounded-full mb-3"
           />
-          <p className="text-white/40 text-xs font-medium animate-pulse">Loading fresh movies...</p>
+          <p className="text-white/40 text-xs font-medium animate-pulse">
+            {hasActiveFilters ? "Finding movies matching your vibe..." : "Loading fresh movies..."}
+          </p>
+        </div>
+      ) : isErrorDeck ? (
+        <div className="flex-1 flex flex-col items-center justify-center px-2 text-center">
+          <h2 className="text-xl font-display font-semibold text-white mb-2">Unable to load movies</h2>
+          <p className="text-white/55 text-sm mb-5 max-w-xs">
+            {fetchError}
+          </p>
+          <div className="flex flex-wrap items-center justify-center gap-2.5">
+            <button
+              type="button"
+              onClick={handleRetryFetch}
+              className="px-5 py-2.5 bg-white hover:bg-white/90 text-black rounded-full text-sm font-semibold transition-all active:scale-95 flex items-center gap-2 cursor-pointer shadow-lg focus-visible:outline-2 focus-visible:outline-white/70 focus-visible:outline-offset-2"
+            >
+              <RotateCcw className="w-4 h-4" aria-hidden="true" /> Try Again
+            </button>
+            {hasActiveFilters && (
+              <button
+                type="button"
+                onClick={handleResetFilters}
+                className="px-5 py-2.5 bg-white/5 hover:bg-white/15 text-white/80 hover:text-white rounded-full text-sm font-medium transition-all border border-white/10 active:scale-95 cursor-pointer"
+              >
+                Reset Filters
+              </button>
+            )}
+          </div>
         </div>
       ) : isEmptyDeck ? (
         <div className="flex-1 flex flex-col items-center justify-center px-2 text-center">
           <h2 className="text-2xl font-display font-bold mb-2">That's a wrap!</h2>
-          <p className="text-white/60 mb-5 max-w-xs">No movies currently in your queue. You can try loading more or head to the chat tab.</p>
+          <p className="text-white/60 mb-5 max-w-xs">
+            {hasActiveFilters
+              ? "No more unseen movies match your current filters. Try resetting or widening them."
+              : "No movies currently in your queue. You can try loading more or head to the chat tab."}
+          </p>
           <div className="flex flex-wrap items-center justify-center gap-2.5">
+            {hasActiveFilters && (
+              <button
+                type="button"
+                onClick={handleResetFilters}
+                className="px-5 py-2.5 bg-white hover:bg-white/90 text-black rounded-full text-sm font-semibold transition-all active:scale-95 flex items-center gap-2 cursor-pointer shadow-lg"
+              >
+                <RotateCcw className="w-4 h-4" aria-hidden="true" /> Reset Filters
+              </button>
+            )}
             {canUndo && (
               <button
                 type="button"
                 onClick={handleUndo}
-                className="px-5 py-2.5 bg-white/5 hover:bg-white/15 text-yellow-400 rounded-xl text-sm font-semibold transition-all border border-yellow-400/25 active:scale-95 flex items-center gap-2 cursor-pointer shadow-lg"
+                className="px-5 py-2.5 bg-white/5 hover:bg-white/15 text-yellow-400 rounded-full text-sm font-semibold transition-all border border-yellow-400/25 active:scale-95 flex items-center gap-2 cursor-pointer shadow-lg"
               >
                 <RotateCcw className="w-4 h-4" aria-hidden="true" /> Undo Last Swipe
               </button>
             )}
-            <button
-              type="button"
-              onClick={() => {
-                setLoading(true);
-                cachedMovies = [];
-                cachedCurrentIndex = 0;
-                currentIndexRef.current = 0;
-                cachedSwipeHistory = [];
-                swipeHistoryRef.current = [];
-                setSwipeHistory([]);
-                setRewindCard(null);
-                initialFetched = false;
-                lastFetchedPage.current = 0;
-                setCurrentIndex(0);
-                setMovies([]);
-                setPage(p => p + 1);
-              }}
-              className="px-5 py-2.5 bg-white/10 hover:bg-white/20 text-white rounded-xl text-sm font-semibold transition-all border border-white/10 active:scale-95 flex items-center gap-2 cursor-pointer shadow-lg"
-            >
-              <RotateCcw className="w-4 h-4" aria-hidden="true" /> Load Movies
-            </button>
+            {!hasActiveFilters && (
+              <button
+                type="button"
+                onClick={() => {
+                  moviesRef.current = [];
+                  cachedMovies = [];
+                  cachedCurrentIndex = 0;
+                  currentIndexRef.current = 0;
+                  cachedSwipeHistory = [];
+                  swipeHistoryRef.current = [];
+                  setSwipeHistory([]);
+                  setRewindCard(null);
+                  cachedExhausted = false;
+                  setIsExhausted(false);
+                  setFetchError(null);
+                  cachedLastFetchedPage = 0;
+                  lastFetchedPageRef.current = 0;
+                  setCurrentIndex(0);
+                  setMovies([]);
+                  setLoading(true);
+                  setPage(p => p + 1);
+                }}
+                className="px-5 py-2.5 bg-white/10 hover:bg-white/20 text-white rounded-full text-sm font-semibold transition-all border border-white/10 active:scale-95 flex items-center gap-2 cursor-pointer shadow-lg"
+              >
+                <RotateCcw className="w-4 h-4" aria-hidden="true" /> Load Movies
+              </button>
+            )}
           </div>
         </div>
       ) : (
@@ -546,7 +864,7 @@ export default function SwipeView({ onColorExtracted }: { onColorExtracted: (col
                   onSwipe={handleSwipe} 
                   onColorExtracted={onColorExtracted}
                   onClick={() => handleSelectMovie(m)}
-                  isActive={!selectedMovie}
+                  isActive={!selectedMovie && !isFilterOpen}
                   rewindFromAction={isRewoundCard ? rewindCard.action : null}
                   onRewindComplete={handleRewindComplete}
                   onSwipeStateChange={handleSwipeStateChange}
@@ -691,6 +1009,13 @@ export default function SwipeView({ onColorExtracted }: { onColorExtracted: (col
           </motion.div>
         )}
       </AnimatePresence>
+      {/* Swipe Deck Filters Modal / Bottom Sheet */}
+      <SwipeFiltersModal
+        isOpen={isFilterOpen}
+        filters={activeFilters}
+        onClose={() => setIsFilterOpen(false)}
+        onApply={handleApplyFilters}
+      />
     </div>
   );
 }
