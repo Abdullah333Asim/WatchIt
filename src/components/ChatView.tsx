@@ -344,7 +344,7 @@ export default function ChatView({ onSidebarToggle }: { onSidebarToggle?: (isOpe
   };
 
   return (
-    <div className="h-[calc(100vh-160px)] flex flex-col relative w-full">
+    <div className="h-[calc(100dvh-160px-env(safe-area-inset-bottom))] md:h-[calc(100dvh-168px)] flex flex-col relative w-full">
       {/* Top Bar Navigation */}
       <div className="w-full flex justify-between px-6 pt-4 z-20 shrink-0 md:fixed md:top-16 md:left-0 md:w-auto md:flex-col md:gap-2 md:pt-4 md:pl-6 pointer-events-none md:[&>*]:pointer-events-auto">
         <button onClick={openSidebar} className="pointer-events-auto glass-panel p-2 flex items-center gap-2 rounded-xl text-white/60 hover:text-white transition-colors">
@@ -403,7 +403,7 @@ export default function ChatView({ onSidebarToggle }: { onSidebarToggle?: (isOpe
       </div>
 
       {/* Floating Input */}
-      <div className="fixed bottom-24 left-0 w-full px-6 flex justify-center z-40 block">
+      <div className="fixed bottom-[calc(max(1rem,env(safe-area-inset-bottom))+4.5rem)] md:bottom-[6.5rem] left-0 w-full px-4 sm:px-6 flex justify-center z-40">
         <div className="w-full max-w-2xl relative">
           <div className="bg-[#1a1a1a]/80 backdrop-blur-3xl rounded-full p-1.5 pl-4 flex items-center border border-white/10 focus-within:border-white/30 focus-within:bg-[#2b2a2a]/90 transition-all shadow-2xl">
             <input 
@@ -457,7 +457,7 @@ export default function ChatView({ onSidebarToggle }: { onSidebarToggle?: (isOpe
                  <Plus className="w-4 h-4" /> New chat
               </button>
 
-              <div className="flex-1 overflow-y-auto space-y-1 dark-scrollbar pb-20">
+              <div className="flex-1 overflow-y-auto space-y-1 dark-scrollbar pb-[calc(5rem+env(safe-area-inset-bottom))]">
                  <div className="text-xs font-semibold text-white/40 mb-3 px-4">Recent</div>
                  {conversations.map(c => (
                    <div 

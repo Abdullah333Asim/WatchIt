@@ -1,5 +1,5 @@
-import { motion, AnimatePresence } from "motion/react";
-import { MessageSquare, LayoutGrid, User } from "lucide-react";
+import { motion, AnimatePresence, useReducedMotion } from "motion/react";
+import { MessageSquare, User } from "lucide-react";
 import { useState, useEffect, ReactNode } from "react";
 import { loginWithGoogle, auth, loginGuest, registerGuest } from "./lib/firebase.ts";
 import { onAuthStateChanged } from "firebase/auth";
@@ -9,6 +9,7 @@ import ProfileView from "./components/ProfileView";
 import MovieListView from "./components/MovieListView";
 import SplashAnimation from "./components/SplashAnimation";
 import LogoAnimation from "./components/LogoAnimation";
+import { usePageMeta } from "./hooks/usePageMeta";
 
 type Tab = "chat" | "swipe" | "profile" | "movies";
 
@@ -107,6 +108,59 @@ export default function App() {
     document.documentElement.style.setProperty('--primary-glow', accentColor);
   }, [accentColor]);
 
+  // Dynamic SPA document title & meta description per active view
+  const pageMeta = (() => {
+    if (isAuthLoading) {
+      return {
+        title: "WatchIt — AI Movie Recommendations & Smart Film Discovery",
+        description: "Discover your next favorite movie with WatchIt. AI-powered film recommendations, personalized swipe lists, and intelligent movie discovery."
+      };
+    }
+    if (!isAuthenticated) {
+      return {
+        title: "Sign In · WatchIt",
+        description: "Sign in to WatchIt to swipe through movies, build your watchlist, and get personalized AI film recommendations."
+      };
+    }
+    switch (activeTab) {
+      case "chat":
+        return {
+          title: "AI Chat · WatchIt",
+          description: "Chat with WatchIt's AI movie concierge for personalized film recommendations tailored to your taste and mood."
+        };
+      case "profile":
+        return {
+          title: "Profile · WatchIt",
+          description: "Manage your WatchIt profile, personal watchlist, watched movie history, and taste preferences."
+        };
+      case "movies":
+        if (movieListType === "Watchlist") {
+          return {
+            title: "Watchlist · WatchIt",
+            description: "Browse, search, and filter movies saved to your WatchIt watchlist."
+          };
+        }
+        if (movieListType === "Watched") {
+          return {
+            title: "Watched · WatchIt",
+            description: "Explore and filter your watched movie history on WatchIt."
+          };
+        }
+        return {
+          title: "Not Watched · WatchIt",
+          description: "Review and filter movies marked as not watched on WatchIt."
+        };
+      case "swipe":
+      default:
+        return {
+          title: "Swipe · WatchIt",
+          description: "Swipe through curated movies and discover your next favorite film with smart recommendations on WatchIt."
+        };
+    }
+  })();
+
+  usePageMeta(pageMeta.title, pageMeta.description);
+
   const renderContent = () => {
     if (isAuthLoading) return null;
     if (!isAuthenticated) return <LoginView />;
@@ -164,7 +218,7 @@ export default function App() {
         <LogoAnimation trigger={logoAnimTrigger} />
       </header>
 
-      <main className="pt-16 pb-24 md:pb-0 md:pt-16 min-h-screen relative z-10">
+      <main className="pt-16 pb-[calc(6rem+env(safe-area-inset-bottom))] md:pb-0 md:pt-16 min-h-[100dvh] relative">
         <AnimatePresence mode="wait">
           <motion.div
             key={activeTab}
@@ -179,9 +233,13 @@ export default function App() {
         </AnimatePresence>
       </main>
 
-      {/* Bottom Nav */}
-      <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-50">
-        <nav id="bottom-nav" className="flex items-center gap-1 p-1.5 bg-[#1c1b1b]/90 backdrop-blur-3xl border border-white/10 shadow-[0_8px_32px_rgba(0,0,0,0.5)] rounded-full">
+      {/* Floating Hovering Capsule Island Navigation (Both Mobile & Desktop) */}
+      <div className="fixed bottom-[max(1rem,env(safe-area-inset-bottom))] md:bottom-6 left-1/2 -translate-x-1/2 z-50 w-[92vw] max-w-[390px] md:w-[440px] md:max-w-none">
+        <nav
+          id="bottom-nav"
+          aria-label="Primary"
+          className="flex items-center gap-1.5 p-1.5 w-full bg-[#161616]/90 backdrop-blur-xl border border-white/10 shadow-2xl rounded-full"
+        >
           <NavItem 
             active={activeTab === 'chat'} 
             onClick={() => {
@@ -191,19 +249,19 @@ export default function App() {
                 navigateToTab('chat');
               }
             }} 
-            icon={<MessageSquare className="w-[18px] h-[18px] flex-shrink-0" />} 
+            icon={<MessageSquare className="w-4 h-4 sm:w-[18px] sm:h-[18px] shrink-0" aria-hidden="true" />} 
             label="Chat"
           />
           <NavItem 
             active={activeTab === 'swipe'} 
             onClick={() => navigateToTab('swipe')} 
-            icon={<CardsIcon className="w-[18px] h-[18px] flex-shrink-0" />} 
+            icon={<CardsIcon className="w-4 h-4 sm:w-[18px] sm:h-[18px] shrink-0" />} 
             label="Swipe"
           />
           <NavItem 
             active={activeTab === 'profile' || activeTab === 'movies'} 
             onClick={() => navigateToTab('profile')} 
-            icon={<User className="w-[18px] h-[18px] flex-shrink-0" />} 
+            icon={<User className="w-4 h-4 sm:w-[18px] sm:h-[18px] shrink-0" aria-hidden="true" />} 
             label="Profile"
           />
         </nav>
@@ -214,35 +272,43 @@ export default function App() {
 }
 
 function NavItem({ active, onClick, icon, label }: { active: boolean, onClick: () => void, icon: ReactNode, label: string }) {
+  const prefersReducedMotion = useReducedMotion();
+  const springTransition = prefersReducedMotion
+    ? { duration: 0.01 }
+    : { type: "spring" as const, stiffness: 360, damping: 30 };
+
   return (
-    <button 
+    <motion.button
+      type="button"
       onClick={onClick}
-      className={`relative flex items-center justify-center transition-all duration-300 rounded-full px-4 py-2.5 overflow-hidden ${active ? 'bg-white/10 text-white' : 'text-white/60 hover:bg-white/5 hover:text-white'}`}
+      aria-current={active ? "page" : undefined}
+      initial={false}
+      animate={{ flexGrow: active ? 10 : 6 }}
+      transition={springTransition}
+      style={{ flexBasis: 0, flexShrink: 1 }}
+      className={`relative flex items-center justify-center min-w-0 h-11 sm:h-12 rounded-full overflow-hidden border transition-colors duration-200 cursor-pointer focus-visible:outline-2 focus-visible:outline-white/70 focus-visible:outline-offset-2 ${
+        active
+          ? 'bg-white/15 border-white/15 text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.12)]'
+          : 'bg-white/[0.03] border-transparent text-white/45 hover:text-white/75 hover:bg-white/[0.06]'
+      }`}
     >
-      <div className={`relative z-10 flex items-center justify-center gap-2 transition-all duration-300 ${active ? 'drop-shadow-[0_0_8px_rgba(255,255,255,0.3)]' : ''}`}>
+      <motion.span
+        initial={false}
+        animate={{
+          scale: active ? 1 : 0.88,
+          opacity: active ? 1 : 0.9,
+        }}
+        transition={springTransition}
+        className={`relative z-10 flex items-center justify-center gap-1.5 sm:gap-2 whitespace-nowrap px-2 ${
+          active ? 'drop-shadow-[0_0_8px_rgba(255,255,255,0.28)]' : ''
+        }`}
+      >
         {icon}
-        <AnimatePresence mode="popLayout">
-          {active && (
-            <motion.span 
-              initial={{ opacity: 0, width: 0, scale: 0.8 }}
-              animate={{ opacity: 1, width: "auto", scale: 1 }}
-              exit={{ opacity: 0, width: 0, scale: 0.8 }}
-              transition={{ duration: 0.2 }}
-              className="text-xs font-bold tracking-wide whitespace-nowrap"
-            >
-              {label}
-            </motion.span>
-          )}
-        </AnimatePresence>
-      </div>
-      {active && (
-        <motion.div 
-          layoutId="nav-bg"
-          className="absolute inset-0 bg-white/5 rounded-full"
-          transition={{ type: "spring", bounce: 0.2, duration: 0.6 }}
-        />
-      )}
-    </button>
+        <span className={`text-xs sm:text-sm tracking-wide whitespace-nowrap ${active ? 'font-semibold' : 'font-medium'}`}>
+          {label}
+        </span>
+      </motion.span>
+    </motion.button>
   );
 }
 
@@ -386,10 +452,10 @@ function LoginView() {
 
 function CardsIcon({ className }: { className?: string }) {
   return (
-    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={className}>
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={className} aria-hidden="true">
       <rect x="7" y="5" width="10" height="14" rx="2" transform="rotate(-30 12 19)" />
       <rect x="7" y="5" width="10" height="14" rx="2" transform="rotate(30 12 19)" />
-      <rect x="7" y="5" width="10" height="14" rx="2" fill="#1c1b1b" />
+      <rect x="7" y="5" width="10" height="14" rx="2" fill="#161616" />
     </svg>
   );
 }

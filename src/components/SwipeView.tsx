@@ -3,6 +3,7 @@ import { motion, useMotionValue, useTransform, useAnimation, AnimatePresence } f
 import { Star, ArrowLeft, ArrowRight, ArrowUp, ArrowDown, X, RotateCcw, Play } from "lucide-react";
 import { extractDominantColor } from "../lib/color";
 import { fetchWithUser } from "../lib/api";
+import { usePageMetaOverride } from "../hooks/usePageMeta";
 interface Movie {
   id: string;
   title: string;
@@ -52,6 +53,15 @@ export default function SwipeView({ onColorExtracted }: { onColorExtracted: (col
   const [isFetching, setIsFetching] = useState(false);
   const [currentTrailerKey, setCurrentTrailerKey] = useState<string | null>(null);
   const [activeTrailerKey, setActiveTrailerKey] = useState<string | null>(null);
+
+  usePageMetaOverride(
+    selectedMovie?.title ? `${selectedMovie.title} · WatchIt` : null,
+    selectedMovie?.title
+      ? ((selectedMovie.synopsis && selectedMovie.synopsis !== 'No synopsis available.'
+          ? selectedMovie.synopsis
+          : null) || `Explore details, rating, reviews, and trailer for ${selectedMovie.title} on WatchIt.`)
+      : null
+  );
 
   useEffect(() => {
     if (!selectedMovie) {
@@ -103,6 +113,21 @@ export default function SwipeView({ onColorExtracted }: { onColorExtracted: (col
       setSelectedMovie(null);
     }
   };
+
+  useEffect(() => {
+    if (!selectedMovie && !activeTrailerKey) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (activeTrailerKey) {
+          setActiveTrailerKey(null);
+        } else if (selectedMovie) {
+          handleCloseMovie();
+        }
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [selectedMovie, activeTrailerKey]);
 
   const isFetchingRef = useRef(false);
 
@@ -201,7 +226,7 @@ export default function SwipeView({ onColorExtracted }: { onColorExtracted: (col
   }, [stackMovies.length, loading, isFetching]);
 
   if (loading || (stackMovies.length === 0 && isFetching)) return (
-    <div className="flex flex-col items-center justify-center h-[calc(100vh-160px)]">
+    <div className="flex flex-col items-center justify-center h-[calc(100dvh-160px-env(safe-area-inset-bottom))] md:h-[calc(100dvh-168px)]">
       <motion.div 
         animate={{ rotate: 360 }}
         transition={{ repeat: Infinity, duration: 2, ease: "linear" }}
@@ -212,7 +237,7 @@ export default function SwipeView({ onColorExtracted }: { onColorExtracted: (col
   );
 
   if (stackMovies.length === 0) return (
-    <div className="flex flex-col items-center justify-center h-[calc(100vh-160px)] px-6 text-center">
+    <div className="flex flex-col items-center justify-center h-[calc(100dvh-160px-env(safe-area-inset-bottom))] md:h-[calc(100dvh-168px)] px-6 text-center">
       <h2 className="text-2xl font-display font-bold mb-2">That's a wrap!</h2>
       <p className="text-white/60 mb-5 max-w-xs">No movies currently in your queue. You can try loading more or head to the chat tab.</p>
       <button
@@ -234,7 +259,7 @@ export default function SwipeView({ onColorExtracted }: { onColorExtracted: (col
   );
 
   return (
-    <div className="relative max-w-md mx-auto px-6 pt-2 h-[calc(100vh-160px)] flex flex-col justify-between overflow-visible">
+    <div className="relative max-w-md mx-auto px-6 pt-2 h-[calc(100dvh-160px-env(safe-area-inset-bottom))] md:h-[calc(100dvh-168px)] flex flex-col justify-between overflow-visible">
       <h1 className="sr-only">Swipe & Discover AI Movie Recommendations</h1>
 
       {/* Keyboard Shortcuts Guide (Desktop Only) */}
@@ -306,7 +331,7 @@ export default function SwipeView({ onColorExtracted }: { onColorExtracted: (col
 
       <AnimatePresence>
         {selectedMovie && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center px-4">
+          <div className="fixed inset-0 z-[100] flex items-center justify-center px-4">
             <motion.div 
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
@@ -318,7 +343,7 @@ export default function SwipeView({ onColorExtracted }: { onColorExtracted: (col
               initial={{ opacity: 0, scale: 0.9, y: 20 }}
               animate={{ opacity: 1, scale: 1, y: 0 }}
               exit={{ opacity: 0, scale: 0.9, y: 20 }}
-              className="relative w-full max-w-lg bg-[#141313] border border-white/10 rounded-2xl overflow-hidden shadow-2xl z-10 flex flex-col max-h-[80vh]"
+              className="relative w-full max-w-lg bg-[#141313] border border-white/10 rounded-2xl overflow-hidden shadow-2xl z-10 flex flex-col max-h-[85dvh] overscroll-contain"
             >
               <button 
                 onClick={handleCloseMovie}

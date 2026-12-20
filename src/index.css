@@ -17,6 +17,10 @@
   }
 }
 
+html {
+  scroll-padding-bottom: calc(6rem + env(safe-area-inset-bottom, 0px));
+}
+
 body {
   @apply bg-[#141313] text-[#e5e2e1] antialiased;
   min-height: 100dvh;

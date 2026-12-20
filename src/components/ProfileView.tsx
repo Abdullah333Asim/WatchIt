@@ -4,6 +4,7 @@ import { User, Fingerprint, ChevronRight, Moon, Tv, Shield, Play, X } from "luci
 import { fetchWithUser } from "../lib/api";
 import { logout } from "../lib/firebase.ts";
 import StarRating from "./StarRating";
+import { usePageMetaOverride } from "../hooks/usePageMeta";
 const isPassAction = (action: string | undefined | null) => action === 'Pass' || action === 'Not Watched';
 const matchesListType = (action: string | undefined | null, type: 'Watched' | 'Watchlist' | 'Pass') => {
   if (type === 'Pass') return isPassAction(action);
@@ -51,6 +52,15 @@ export default function ProfileView({ onViewList, isActive = true }: { onViewLis
   const [castMembers, setCastMembers] = useState<string[]>([]);
   const [isCastLoading, setIsCastLoading] = useState(false);
   const [movieExtra, setMovieExtra] = useState<{ duration?: string; synopsis?: string }>({});
+
+  usePageMetaOverride(
+    selectedMovie?.title ? `${selectedMovie.title} · WatchIt` : null,
+    selectedMovie?.title
+      ? ((selectedMovie.synopsis && selectedMovie.synopsis !== 'No synopsis available.'
+          ? selectedMovie.synopsis
+          : movieExtra.synopsis) || `Explore details, rating, cast, and trailer for ${selectedMovie.title} on WatchIt.`)
+      : null
+  );
 
   useEffect(() => {
     if (!selectedMovie?.id) {
@@ -290,6 +300,21 @@ export default function ProfileView({ onViewList, isActive = true }: { onViewLis
     }
   };
 
+  useEffect(() => {
+    if (!selectedMovie && !activeTrailerKey) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (activeTrailerKey) {
+          setActiveTrailerKey(null);
+        } else if (selectedMovie) {
+          handleCloseMovie();
+        }
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [selectedMovie, activeTrailerKey]);
+
   const handleAvatarUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (file) {
@@ -416,7 +441,7 @@ export default function ProfileView({ onViewList, isActive = true }: { onViewLis
   if (loading) return null;
 
   return (
-    <div className="max-w-4xl mx-auto px-6 py-8 pb-32">
+    <div className="max-w-4xl mx-auto px-6 py-8 pb-20 md:pb-32">
       {/* Profile Header */}
       <section className="flex flex-col md:flex-row items-center md:items-start gap-6 mb-12">
         <div className="relative w-24 h-24 md:w-32 md:h-32 rounded-full overflow-hidden border-2 border-[#c9c6c5] shadow-[0_0_30px_rgba(201,198,197,0.1)] shrink-0 bg-[#2b2a2a] group">
@@ -517,23 +542,18 @@ export default function ProfileView({ onViewList, isActive = true }: { onViewLis
                 initial={{ scale: 0.95, opacity: 0 }}
                 animate={{ scale: 1, opacity: 1 }}
                 exit={{ scale: 0.95, opacity: 0 }}
-                className="relative bg-[#1c1b1b] border border-white/10 p-5 sm:p-6 rounded-2xl max-w-xl md:max-w-2xl w-full shadow-2xl max-h-[90vh] overflow-y-auto" 
+                className="relative bg-[#1c1b1b] border border-white/10 p-5 sm:p-6 rounded-2xl max-w-xl md:max-w-2xl w-full shadow-2xl max-h-[90dvh] overflow-y-auto overscroll-contain" 
                 onClick={e => e.stopPropagation()}
               >
-                {/* Top Header Bar with Clean Dismiss (X) that never overlaps buttons */}
-                <div className="flex items-center justify-between pb-3 mb-4 border-b border-white/10">
-                  <div className="flex items-center gap-2">
-                    <span className="w-2 h-2 rounded-full bg-yellow-400"></span>
-                    <span className="text-xs font-bold uppercase tracking-wider text-white/60">Movie Details</span>
-                  </div>
-                  <button
-                    onClick={handleCloseMovie}
-                    className="p-1.5 rounded-lg text-white/50 hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
-                    title="Close"
-                  >
-                    <X className="w-5 h-5" />
-                  </button>
-                </div>
+                <button
+                  type="button"
+                  onClick={handleCloseMovie}
+                  className="absolute top-4 right-4 z-20 p-1.5 rounded-lg text-white/50 hover:text-white hover:bg-white/10 focus-visible:outline-2 focus-visible:outline-white/70 transition-colors cursor-pointer"
+                  aria-label="Close modal"
+                  title="Close"
+                >
+                  <X className="w-5 h-5" aria-hidden="true" />
+                </button>
 
                 <div className="flex flex-col md:flex-row gap-5 md:gap-6">
                   {/* LEFT SIDE: Poster, Title, Meta, Stars, Synopsis, Cast */}
@@ -568,7 +588,7 @@ export default function ProfileView({ onViewList, isActive = true }: { onViewLis
                         </div>
                       )}
 
-                      <div className="flex-1 min-w-0 pr-2">
+                      <div className="flex-1 min-w-0 pr-9 md:pr-0">
                         {imdbUrl ? (
                           <a
                             href={imdbUrl}
@@ -647,7 +667,7 @@ export default function ProfileView({ onViewList, isActive = true }: { onViewLis
                   </div>
 
                   {/* RIGHT SIDE: Action Buttons */}
-                  <div className="w-full md:w-56 shrink-0 flex flex-col justify-center space-y-2.5 md:border-l md:border-white/10 md:pl-6 pt-3 md:pt-0 border-t md:border-t-0 border-white/10">
+                  <div className="w-full md:w-56 shrink-0 flex flex-col justify-center space-y-2.5 md:border-l md:border-white/10 md:pl-6 md:pt-9 pt-3 border-t md:border-t-0 border-white/10">
                     {selectedMovie.action === 'Watchlist' && (
                       <button 
                         onClick={() => handleMoveToWatched(selectedMovie.id)}
