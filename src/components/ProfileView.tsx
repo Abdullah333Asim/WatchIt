@@ -5,6 +5,7 @@ import { fetchWithUser } from "../lib/api";
 import { logout } from "../lib/firebase.ts";
 import StarRating from "./StarRating";
 import { usePageMetaOverride } from "../hooks/usePageMeta";
+import WatchProviders from "./WatchProviders";
 const isPassAction = (action: string | undefined | null) => action === 'Pass' || action === 'Not Watched';
 const matchesListType = (action: string | undefined | null, type: 'Watched' | 'Watchlist' | 'Pass') => {
   if (type === 'Pass') return isPassAction(action);
@@ -646,6 +647,9 @@ export default function ProfileView({ onViewList, isActive = true }: { onViewLis
                         </p>
                       )}
                     </div>
+
+                    {/* Where to Watch Section */}
+                    <WatchProviders movieId={selectedMovie.id} compact />
 
                     {/* Main Cast Section */}
                     <div className="space-y-1.5">

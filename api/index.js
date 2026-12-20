@@ -599,6 +599,94 @@ async function fetchMovieCredits(id) {
     return { cast: [], duration: dbDuration, synopsis: dbSynopsis };
   }
 }
+var providersRawCache = /* @__PURE__ */ new Map();
+var PROVIDERS_TTL_MS = 60 * 60 * 1e3;
+function normalizeProviderList(list, maxCount = 8) {
+  if (!Array.isArray(list) || list.length === 0) return [];
+  const sorted = [...list].sort((a, b) => (a?.display_priority ?? 999) - (b?.display_priority ?? 999));
+  const seen = /* @__PURE__ */ new Set();
+  const out = [];
+  for (const item of sorted) {
+    if (!item || typeof item.provider_id !== "number" || !item.provider_name || !item.logo_path) continue;
+    if (seen.has(item.provider_id)) continue;
+    seen.add(item.provider_id);
+    out.push({
+      provider_id: item.provider_id,
+      provider_name: item.provider_name,
+      logo_path: item.logo_path
+    });
+    if (out.length >= maxCount) break;
+  }
+  return out;
+}
+async function fetchMovieWatchProviders(id, requestedRegion) {
+  const empty = {
+    region: requestedRegion,
+    isFallback: false,
+    link: null,
+    flatrate: [],
+    rent: [],
+    buy: []
+  };
+  if (!TMDB_API_KEY) return empty;
+  try {
+    const now = Date.now();
+    let results = null;
+    const cached = providersRawCache.get(id);
+    if (cached && cached.expiresAt > now) {
+      results = cached.results;
+    } else {
+      const res = await fetch(
+        `${TMDB_BASE_URL}/movie/${encodeURIComponent(id)}/watch/providers?api_key=${TMDB_API_KEY}`
+      );
+      if (!res.ok) return empty;
+      const data = await res.json();
+      results = data && typeof data.results === "object" && data.results ? data.results : {};
+      providersRawCache.set(id, { results, expiresAt: now + PROVIDERS_TTL_MS });
+    }
+    const extractRegion = (code) => {
+      const entry = results?.[code];
+      const flatrate = normalizeProviderList(entry?.flatrate);
+      const rent = normalizeProviderList(entry?.rent);
+      const buy = normalizeProviderList(entry?.buy);
+      const link = typeof entry?.link === "string" ? entry.link : null;
+      return { flatrate, rent, buy, link, hasAny: flatrate.length > 0 || rent.length > 0 || buy.length > 0 };
+    };
+    const primary = extractRegion(requestedRegion);
+    if (primary.hasAny || requestedRegion === "US") {
+      return {
+        region: requestedRegion,
+        isFallback: false,
+        link: primary.link,
+        flatrate: primary.flatrate,
+        rent: primary.rent,
+        buy: primary.buy
+      };
+    }
+    const usFallback = extractRegion("US");
+    if (usFallback.hasAny) {
+      return {
+        region: "US",
+        isFallback: true,
+        link: usFallback.link,
+        flatrate: usFallback.flatrate,
+        rent: usFallback.rent,
+        buy: usFallback.buy
+      };
+    }
+    return {
+      region: requestedRegion,
+      isFallback: false,
+      link: primary.link,
+      flatrate: [],
+      rent: [],
+      buy: []
+    };
+  } catch (e) {
+    console.error("Failed to fetch watch providers from TMDB", e);
+    return empty;
+  }
+}
 
 // app.ts
 var import_bcryptjs = __toESM(require("bcryptjs"));
@@ -733,6 +821,35 @@ function createApp() {
     } catch (error) {
       console.error("Get credits error", error);
       res.json({ cast: [] });
+    }
+  });
+  app2.get("/api/movies/:id/providers", requireAuth, async (req, res) => {
+    const { id } = req.params;
+    const parseRegion = (val) => {
+      if (typeof val !== "string") return null;
+      const clean = val.trim().toUpperCase();
+      return /^[A-Z]{2}$/.test(clean) ? clean : null;
+    };
+    const queryRegion = parseRegion(req.query.region);
+    const rawVercelCountry = req.headers["x-vercel-ip-country"];
+    const vercelRegion = parseRegion(Array.isArray(rawVercelCountry) ? rawVercelCountry[0] : rawVercelCountry);
+    const clientHintRegion = parseRegion(req.query.fallbackRegion);
+    const region = queryRegion || vercelRegion || clientHintRegion || "US";
+    try {
+      const data = await fetchMovieWatchProviders(id, region);
+      res.setHeader("Cache-Control", "public, max-age=3600");
+      res.setHeader("Vary", "x-vercel-ip-country");
+      res.json(data);
+    } catch (error) {
+      console.error("Get watch providers error", error);
+      res.json({
+        region,
+        isFallback: false,
+        link: null,
+        flatrate: [],
+        rent: [],
+        buy: []
+      });
     }
   });
   app2.get("/api/movies/:id", requireAuth, async (req, res) => {

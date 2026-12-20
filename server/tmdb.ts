@@ -268,3 +268,115 @@ export async function fetchMovieCredits(id: string): Promise<{ cast: string[]; d
   }
 }
 
+export interface WatchProviderItem {
+  provider_id: number;
+  provider_name: string;
+  logo_path: string;
+}
+
+export interface WatchProvidersResponse {
+  region: string;
+  isFallback: boolean;
+  link: string | null;
+  flatrate: WatchProviderItem[];
+  rent: WatchProviderItem[];
+  buy: WatchProviderItem[];
+}
+
+const providersRawCache = new Map<string, { results: Record<string, any>; expiresAt: number }>();
+const PROVIDERS_TTL_MS = 60 * 60 * 1000; // 1 hour
+
+function normalizeProviderList(list: any[] | undefined, maxCount = 8): WatchProviderItem[] {
+  if (!Array.isArray(list) || list.length === 0) return [];
+  const sorted = [...list].sort((a, b) => (a?.display_priority ?? 999) - (b?.display_priority ?? 999));
+  const seen = new Set<number>();
+  const out: WatchProviderItem[] = [];
+  for (const item of sorted) {
+    if (!item || typeof item.provider_id !== 'number' || !item.provider_name || !item.logo_path) continue;
+    if (seen.has(item.provider_id)) continue;
+    seen.add(item.provider_id);
+    out.push({
+      provider_id: item.provider_id,
+      provider_name: item.provider_name,
+      logo_path: item.logo_path,
+    });
+    if (out.length >= maxCount) break;
+  }
+  return out;
+}
+
+export async function fetchMovieWatchProviders(id: string, requestedRegion: string): Promise<WatchProvidersResponse> {
+  const empty: WatchProvidersResponse = {
+    region: requestedRegion,
+    isFallback: false,
+    link: null,
+    flatrate: [],
+    rent: [],
+    buy: [],
+  };
+
+  if (!TMDB_API_KEY) return empty;
+
+  try {
+    const now = Date.now();
+    let results: Record<string, any> | null = null;
+    const cached = providersRawCache.get(id);
+    if (cached && cached.expiresAt > now) {
+      results = cached.results;
+    } else {
+      const res = await fetch(
+        `${TMDB_BASE_URL}/movie/${encodeURIComponent(id)}/watch/providers?api_key=${TMDB_API_KEY}`
+      );
+      if (!res.ok) return empty;
+      const data = await res.json();
+      results = data && typeof data.results === 'object' && data.results ? data.results : {};
+      providersRawCache.set(id, { results, expiresAt: now + PROVIDERS_TTL_MS });
+    }
+
+    const extractRegion = (code: string) => {
+      const entry = results?.[code];
+      const flatrate = normalizeProviderList(entry?.flatrate);
+      const rent = normalizeProviderList(entry?.rent);
+      const buy = normalizeProviderList(entry?.buy);
+      const link = typeof entry?.link === 'string' ? entry.link : null;
+      return { flatrate, rent, buy, link, hasAny: flatrate.length > 0 || rent.length > 0 || buy.length > 0 };
+    };
+
+    const primary = extractRegion(requestedRegion);
+    if (primary.hasAny || requestedRegion === 'US') {
+      return {
+        region: requestedRegion,
+        isFallback: false,
+        link: primary.link,
+        flatrate: primary.flatrate,
+        rent: primary.rent,
+        buy: primary.buy,
+      };
+    }
+
+    const usFallback = extractRegion('US');
+    if (usFallback.hasAny) {
+      return {
+        region: 'US',
+        isFallback: true,
+        link: usFallback.link,
+        flatrate: usFallback.flatrate,
+        rent: usFallback.rent,
+        buy: usFallback.buy,
+      };
+    }
+
+    return {
+      region: requestedRegion,
+      isFallback: false,
+      link: primary.link,
+      flatrate: [],
+      rent: [],
+      buy: [],
+    };
+  } catch (e) {
+    console.error("Failed to fetch watch providers from TMDB", e);
+    return empty;
+  }
+}
+

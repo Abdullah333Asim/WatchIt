@@ -4,6 +4,7 @@ import { Star, ArrowLeft, ArrowRight, ArrowUp, ArrowDown, X, RotateCcw, Play } f
 import { extractDominantColor } from "../lib/color";
 import { fetchWithUser } from "../lib/api";
 import { usePageMetaOverride } from "../hooks/usePageMeta";
+import WatchProviders from "./WatchProviders";
 interface Movie {
   id: string;
   title: string;
@@ -408,6 +409,7 @@ export default function SwipeView({ onColorExtracted }: { onColorExtracted: (col
                     {selectedMovie.synopsis}
                   </p>
                 </div>
+                <WatchProviders movieId={selectedMovie.id} />
                 <MovieReviews movieId={selectedMovie.id} />
               </div>
             </motion.div>

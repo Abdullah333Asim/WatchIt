@@ -6,7 +6,7 @@ import { eq, and, sql, desc } from "drizzle-orm";
 import { getRecommendations } from "./server/gemini";
 import { randomUUID } from "crypto";
 import { requireAuth, AuthRequest } from "./server/middleware";
-import { loadPopularMovies, searchMovieAndSave, fetchMovieTrailer, fetchMovieCredits } from "./server/tmdb";
+import { loadPopularMovies, searchMovieAndSave, fetchMovieTrailer, fetchMovieCredits, fetchMovieWatchProviders } from "./server/tmdb";
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
 
@@ -165,6 +165,40 @@ export function createApp() {
     } catch (error) {
       console.error("Get credits error", error);
       res.json({ cast: [] });
+    }
+  });
+
+  app.get("/api/movies/:id/providers", requireAuth, async (req, res) => {
+    const { id } = req.params;
+    const parseRegion = (val: unknown): string | null => {
+      if (typeof val !== "string") return null;
+      const clean = val.trim().toUpperCase();
+      return /^[A-Z]{2}$/.test(clean) ? clean : null;
+    };
+
+    const queryRegion = parseRegion(req.query.region);
+    const rawVercelCountry = req.headers["x-vercel-ip-country"];
+    const vercelRegion = parseRegion(Array.isArray(rawVercelCountry) ? rawVercelCountry[0] : rawVercelCountry);
+    const clientHintRegion = parseRegion(req.query.fallbackRegion);
+
+    // Priority: explicit ?region= -> Vercel x-vercel-ip-country -> optional client locale hint -> 'US'
+    const region = queryRegion || vercelRegion || clientHintRegion || "US";
+
+    try {
+      const data = await fetchMovieWatchProviders(id, region);
+      res.setHeader("Cache-Control", "public, max-age=3600");
+      res.setHeader("Vary", "x-vercel-ip-country");
+      res.json(data);
+    } catch (error) {
+      console.error("Get watch providers error", error);
+      res.json({
+        region,
+        isFallback: false,
+        link: null,
+        flatrate: [],
+        rent: [],
+        buy: [],
+      });
     }
   });
 
