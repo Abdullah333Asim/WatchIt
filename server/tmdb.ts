@@ -798,3 +798,119 @@ export async function ensureMovieInDb(
   }
 }
 
+export interface ChatMovieRef {
+  title: string;
+  year?: number;
+}
+
+export async function enrichChatMovies(refs: ChatMovieRef[]): Promise<SearchTMDBMovie[]> {
+  if (!TMDB_API_KEY || !Array.isArray(refs) || refs.length === 0) {
+    return [];
+  }
+
+  // Deduplicate input titles and cap to 6 movies per reply
+  const uniqueRefs: ChatMovieRef[] = [];
+  const seenTitles = new Set<string>();
+  for (const ref of refs) {
+    const cleanTitle = (ref?.title || "")
+      .replace(/\s*[\(\[\{]\d{4}[\)\]\}]\s*$/, "")
+      .trim();
+    if (!cleanTitle) continue;
+    const key = cleanTitle.toLowerCase();
+    if (seenTitles.has(key)) continue;
+    seenTitles.add(key);
+    const parsedYear =
+      typeof ref.year === "number" && Number.isInteger(ref.year) && ref.year >= 1888 && ref.year <= 2100
+        ? ref.year
+        : undefined;
+    uniqueRefs.push({ title: cleanTitle, year: parsedYear });
+    if (uniqueRefs.length >= 6) break;
+  }
+
+  if (uniqueRefs.length === 0) return [];
+
+  const settled = await Promise.allSettled(
+    uniqueRefs.map(async (ref): Promise<SearchTMDBMovie | null> => {
+      const fetchMatch = async (withYear: boolean) => {
+        const params = new URLSearchParams({
+          api_key: TMDB_API_KEY,
+          query: ref.title,
+          include_adult: "false",
+          language: "en-US",
+          page: "1",
+        });
+        if (withYear && ref.year) {
+          params.set("primary_release_year", String(ref.year));
+        }
+        const res = await fetch(`${TMDB_BASE_URL}/search/movie?${params.toString()}`);
+        if (!res.ok) return [];
+        const data = await res.json();
+        return Array.isArray(data?.results) ? data.results : [];
+      };
+
+      let candidates = await fetchMatch(Boolean(ref.year));
+      if (candidates.length === 0 && ref.year) {
+        candidates = await fetchMatch(false);
+      }
+
+      if (candidates.length === 0) return null;
+
+      const targetLower = ref.title.toLowerCase();
+      const match =
+        candidates.find(
+          (item: any) =>
+            item?.id &&
+            item?.poster_path &&
+            typeof item?.title === "string" &&
+            item.title.trim().toLowerCase() === targetLower
+        ) ||
+        candidates.find((item: any) => item?.id && item?.poster_path && item?.title) ||
+        candidates.find((item: any) => item?.id && item?.title);
+
+      if (!match) return null;
+
+      const year = match.release_date
+        ? parseInt(String(match.release_date).split("-")[0], 10) || ref.year || 0
+        : ref.year || 0;
+      const genresList: string[] = (match.genre_ids || [])
+        .map((gid: number) => GENRES[gid])
+        .filter(Boolean);
+      const posterUrl = match.poster_path
+        ? `https://image.tmdb.org/t/p/w500${match.poster_path}`
+        : null;
+      const overview =
+        typeof match.overview === "string" && match.overview.trim().length > 0
+          ? match.overview.trim()
+          : "No synopsis available.";
+      const rating = match.vote_average ? parseFloat(Number(match.vote_average).toFixed(1)) : 0;
+
+      return {
+        id: String(match.id),
+        title: String(match.title).trim(),
+        year,
+        genre: genresList.join(", ") || "Unknown",
+        genres: genresList,
+        duration: "",
+        synopsis: overview,
+        overview,
+        poster_url: posterUrl,
+        poster: posterUrl,
+        rating,
+        imdb_id: null,
+        trailer_key: null,
+      };
+    })
+  );
+
+  const enriched: SearchTMDBMovie[] = [];
+  const seenIds = new Set<string>();
+  for (const outcome of settled) {
+    if (outcome.status !== "fulfilled" || !outcome.value) continue;
+    if (seenIds.has(outcome.value.id)) continue;
+    seenIds.add(outcome.value.id);
+    enriched.push(outcome.value);
+  }
+
+  return enriched;
+}
+

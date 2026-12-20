@@ -151,69 +151,35 @@ var ai = geminiApiKey ? new import_genai.GoogleGenAI({
   }
 }) : null;
 async function getRecommendations(preferences, history, query, chatHistoryText = "") {
+  const safePreferences = (preferences || "").replace(/[\r\n\t]+/g, " ").slice(0, 600);
   const safeHistory = (history || "").replace(/[\r\n\t]+/g, " ").slice(0, 1e3);
   const safeQuery = (query || "").replace(/[\r\n\t]+/g, " ").slice(0, 500);
-  const safeChatHistory = (chatHistoryText || "").slice(0, 2e3);
+  const safeChatHistory = (chatHistoryText || "").slice(0, 2400);
   const prompt = `
-    You are Cine Noir, a friendly, semi-formal movie recommender.
-    User's Recently Swiped/Watched History (DO NOT recommend these again): ${safeHistory}
-    
-    Previous Conversation:
-    ${safeChatHistory}
-    
-    User Request: ${safeQuery}
-    
-    Provide highly specific movie/show recommendations based on their watched history and request. 
-    Focus on the "vibe" and specific artistic preferences.
-    Act as if you are a sophisticated curator in a dark, atmospheric theater lobby.
+You are WatchIt's AI cinema curator \u2014 knowledgeable, concise, and perceptive, speaking naturally like a sharp cinephile in a dark screening room.
 
-    You MUST respond with valid JSON in the following format:
-    {
-      "reply": "Your conversational reply to the user, spoken as Cine Noir.",
-      "recommendations": [
-        {
-          "title": "Movie title",
-          "year": "Release year",
-          "synopsis": "Brief synopsis",
-          "why_it_matches": "Why it matches their taste"
-        }
-      ]
-    }
-  `;
+User's Taste Notes: ${safePreferences || "Not specified yet."}
+User's Recently Logged Movies (DO NOT recommend these again): ${safeHistory || "None yet."}
+
+Previous Conversation:
+${safeChatHistory || "None."}
+
+User Message: ${safeQuery}
+
+Response Rules:
+1. Write a natural, well-paced conversational reply in clean Markdown. Never output raw JSON in the prose or mention any hidden tags.
+2. Whenever you recommend specific movies, append a single machine-readable block at the VERY END of your reply with the exact format:
+<movies_json>[{"title":"Movie Title","year":2010}]</movies_json>
+3. Include at most 6 movies in <movies_json>. Use exact canonical English titles and 4-digit integer release years.
+4. For general conversation, film analysis, or follow-up questions that do NOT recommend specific films, OMIT the <movies_json> tag completely.
+`.trim();
   const fetchGemini = async () => {
     if (!ai) {
       throw new Error("GEMINI_API_KEY not configured.");
     }
     const response = await ai.models.generateContent({
       model: process.env.GEMINI_MODEL || "gemini-3.8-flash",
-      contents: prompt,
-      config: {
-        responseMimeType: "application/json",
-        responseSchema: {
-          type: import_genai.Type.OBJECT,
-          properties: {
-            reply: {
-              type: import_genai.Type.STRING,
-              description: "Your conversational reply to the user, spoken as Cine Noir."
-            },
-            recommendations: {
-              type: import_genai.Type.ARRAY,
-              description: "A list of movie recommendations.",
-              items: {
-                type: import_genai.Type.OBJECT,
-                properties: {
-                  title: { type: import_genai.Type.STRING, description: "Movie title" },
-                  year: { type: import_genai.Type.STRING, description: "Release year" },
-                  synopsis: { type: import_genai.Type.STRING, description: "Brief synopsis" },
-                  why_it_matches: { type: import_genai.Type.STRING, description: "Why it matches their taste" }
-                },
-                required: ["title", "year", "synopsis", "why_it_matches"]
-              }
-            }
-          },
-          required: ["reply", "recommendations"]
-        }
-      }
+      contents: prompt
     });
     if (!response.text) {
       throw new Error("Empty response from Gemini.");
@@ -236,7 +202,6 @@ async function getRecommendations(preferences, history, query, chatHistoryText =
     const response = await openrouter.chat.completions.create({
       model: process.env.OPENROUTER_MODEL || "meta-llama/llama-3.1-8b-instruct",
       messages: [{ role: "user", content: prompt }],
-      response_format: { type: "json_object" },
       temperature: 0.7
     });
     const content = response.choices[0]?.message?.content;
@@ -246,29 +211,15 @@ async function getRecommendations(preferences, history, query, chatHistoryText =
     return content;
   };
   const fetchLocalVault = () => {
-    return JSON.stringify({
-      reply: "The external cinema networks are temporarily clouded, but my private vault is open. Here are some timeless, atmospheric selections matching your taste while the connection re-establishes.",
-      recommendations: [
-        {
-          title: "Blade Runner 2049",
-          year: "2017",
-          synopsis: "A young blade runner's discovery of a long-buried secret leads him to track down former blade runner Rick Deckard.",
-          why_it_matches: "A supreme atmospheric noir with mesmerizing neo-classical visuals."
-        },
-        {
-          title: "Drive",
-          year: "2011",
-          synopsis: "A mysterious Hollywood stuntman and mechanic who moonlights as a getaway driver finds himself in trouble when he helps out his neighbor.",
-          why_it_matches: "Hypnotic synthwave neo-noir with razor-sharp direction."
-        },
-        {
-          title: "Chinatown",
-          year: "1974",
-          synopsis: "A private detective hired to expose an adulterer finds himself caught in a web of deceit, corruption, and murder.",
-          why_it_matches: "The quintessential hardboiled detective mystery that defines the noir ethos."
-        }
-      ]
-    });
+    return [
+      "The projection booth hit a brief snag, so I pulled three atmospheric staples from the archive while the line clears:",
+      "",
+      "- **Blade Runner 2049** (2017) \u2014 Monumental neo-noir sci-fi with hypnotic pacing and unforgettable cinematography.",
+      "- **Drive** (2011) \u2014 Razor-sharp Los Angeles nighttime thriller steeped in tension and restraint.",
+      "- **Chinatown** (1974) \u2014 The gold standard of sun-bleached detective mystery.",
+      "",
+      '<movies_json>[{"title":"Blade Runner 2049","year":2017},{"title":"Drive","year":2011},{"title":"Chinatown","year":1974}]</movies_json>'
+    ].join("\n");
   };
   try {
     const winner = await Promise.any([fetchGemini(), fetchOpenRouter()]);
@@ -452,88 +403,6 @@ async function loadPopularMovies(page = 1) {
     console.error("Failed to load TMDB movies", e);
   }
   return false;
-}
-async function searchMovieAndSave(title, yearStr) {
-  if (!TMDB_API_KEY) return null;
-  try {
-    const cleanTitle = title.replace(/\s*[\(\[\{]\d{4}[\)\]\}]\s*$/, "").trim();
-    const cleanYear = yearStr && !isNaN(parseInt(yearStr)) ? parseInt(yearStr).toString() : "";
-    const yearQuery = cleanYear ? `&primary_release_year=${cleanYear}` : "";
-    let res = await fetch(`${TMDB_BASE_URL}/search/movie?api_key=${TMDB_API_KEY}&query=${encodeURIComponent(cleanTitle)}${yearQuery}&language=en-US`);
-    if (!res.ok) return null;
-    let data = await res.json();
-    if ((!data.results || data.results.length === 0) && yearQuery) {
-      res = await fetch(`${TMDB_BASE_URL}/search/movie?api_key=${TMDB_API_KEY}&query=${encodeURIComponent(cleanTitle)}&language=en-US`);
-      if (res.ok) {
-        data = await res.json();
-      }
-    }
-    if (data.results && data.results.length > 0) {
-      const m = data.results.find((item) => item.poster_path) || data.results[0];
-      const year = m.release_date ? parseInt(m.release_date.split("-")[0]) : cleanYear ? parseInt(cleanYear) : 0;
-      const genres = (m.genre_ids || []).map((id) => GENRES[id]).filter(Boolean).join(", ");
-      let duration = "120m";
-      let imdbId = null;
-      let trailerKey = null;
-      try {
-        const detailRes = await fetch(`${TMDB_BASE_URL}/movie/${m.id}?api_key=${TMDB_API_KEY}&language=en-US&append_to_response=videos`);
-        if (detailRes.ok) {
-          const detailData = await detailRes.json();
-          if (detailData.runtime) {
-            duration = `${detailData.runtime}m`;
-          }
-          if (detailData.imdb_id) {
-            imdbId = detailData.imdb_id;
-          }
-          if (detailData.videos && Array.isArray(detailData.videos.results)) {
-            const trailer = detailData.videos.results.find((v) => v.site === "YouTube" && v.type === "Trailer" && v.official) || detailData.videos.results.find((v) => v.site === "YouTube" && v.type === "Trailer") || detailData.videos.results.find((v) => v.site === "YouTube" && (v.type === "Teaser" || v.type === "Clip"));
-            if (trailer && trailer.key) {
-              trailerKey = trailer.key;
-            }
-          }
-        }
-      } catch (e) {
-      }
-      const poster_url = m.poster_path ? `https://image.tmdb.org/t/p/w500${m.poster_path}` : null;
-      try {
-        await db.insert(movies).values({
-          id: m.id.toString(),
-          title: m.title,
-          year,
-          genre: genres || "Unknown",
-          duration,
-          synopsis: m.overview || "No synopsis available.",
-          posterUrl: poster_url,
-          rating: m.vote_average ? parseFloat(m.vote_average.toFixed(1)) : 0,
-          imdbId,
-          trailerKey
-        }).onConflictDoUpdate({
-          target: movies.id,
-          set: {
-            posterUrl: poster_url,
-            title: m.title,
-            year,
-            rating: m.vote_average ? parseFloat(m.vote_average.toFixed(1)) : 0,
-            imdbId: imdbId || import_drizzle_orm2.sql`movies.imdb_id`,
-            trailerKey: trailerKey || import_drizzle_orm2.sql`movies.trailer_key`
-          }
-        });
-      } catch (e) {
-      }
-      return {
-        id: m.id.toString(),
-        title: m.title,
-        year,
-        poster_url,
-        rating: m.vote_average ? parseFloat(m.vote_average.toFixed(1)) : 0,
-        imdb_id: imdbId,
-        trailer_key: trailerKey
-      };
-    }
-  } catch (e) {
-    console.error("Failed to search movie", e);
-  }
-  return null;
 }
 async function fetchMovieTrailer(id) {
   if (!TMDB_API_KEY) return null;
@@ -992,6 +861,83 @@ async function ensureMovieInDb(movieId, fallback) {
     console.error("Failed to upsert movie into DB:", e);
     return false;
   }
+}
+async function enrichChatMovies(refs) {
+  if (!TMDB_API_KEY || !Array.isArray(refs) || refs.length === 0) {
+    return [];
+  }
+  const uniqueRefs = [];
+  const seenTitles = /* @__PURE__ */ new Set();
+  for (const ref of refs) {
+    const cleanTitle = (ref?.title || "").replace(/\s*[\(\[\{]\d{4}[\)\]\}]\s*$/, "").trim();
+    if (!cleanTitle) continue;
+    const key = cleanTitle.toLowerCase();
+    if (seenTitles.has(key)) continue;
+    seenTitles.add(key);
+    const parsedYear = typeof ref.year === "number" && Number.isInteger(ref.year) && ref.year >= 1888 && ref.year <= 2100 ? ref.year : void 0;
+    uniqueRefs.push({ title: cleanTitle, year: parsedYear });
+    if (uniqueRefs.length >= 6) break;
+  }
+  if (uniqueRefs.length === 0) return [];
+  const settled = await Promise.allSettled(
+    uniqueRefs.map(async (ref) => {
+      const fetchMatch = async (withYear) => {
+        const params = new URLSearchParams({
+          api_key: TMDB_API_KEY,
+          query: ref.title,
+          include_adult: "false",
+          language: "en-US",
+          page: "1"
+        });
+        if (withYear && ref.year) {
+          params.set("primary_release_year", String(ref.year));
+        }
+        const res = await fetch(`${TMDB_BASE_URL}/search/movie?${params.toString()}`);
+        if (!res.ok) return [];
+        const data = await res.json();
+        return Array.isArray(data?.results) ? data.results : [];
+      };
+      let candidates = await fetchMatch(Boolean(ref.year));
+      if (candidates.length === 0 && ref.year) {
+        candidates = await fetchMatch(false);
+      }
+      if (candidates.length === 0) return null;
+      const targetLower = ref.title.toLowerCase();
+      const match = candidates.find(
+        (item) => item?.id && item?.poster_path && typeof item?.title === "string" && item.title.trim().toLowerCase() === targetLower
+      ) || candidates.find((item) => item?.id && item?.poster_path && item?.title) || candidates.find((item) => item?.id && item?.title);
+      if (!match) return null;
+      const year = match.release_date ? parseInt(String(match.release_date).split("-")[0], 10) || ref.year || 0 : ref.year || 0;
+      const genresList = (match.genre_ids || []).map((gid) => GENRES[gid]).filter(Boolean);
+      const posterUrl = match.poster_path ? `https://image.tmdb.org/t/p/w500${match.poster_path}` : null;
+      const overview = typeof match.overview === "string" && match.overview.trim().length > 0 ? match.overview.trim() : "No synopsis available.";
+      const rating = match.vote_average ? parseFloat(Number(match.vote_average).toFixed(1)) : 0;
+      return {
+        id: String(match.id),
+        title: String(match.title).trim(),
+        year,
+        genre: genresList.join(", ") || "Unknown",
+        genres: genresList,
+        duration: "",
+        synopsis: overview,
+        overview,
+        poster_url: posterUrl,
+        poster: posterUrl,
+        rating,
+        imdb_id: null,
+        trailer_key: null
+      };
+    })
+  );
+  const enriched = [];
+  const seenIds = /* @__PURE__ */ new Set();
+  for (const outcome of settled) {
+    if (outcome.status !== "fulfilled" || !outcome.value) continue;
+    if (seenIds.has(outcome.value.id)) continue;
+    seenIds.add(outcome.value.id);
+    enriched.push(outcome.value);
+  }
+  return enriched;
 }
 
 // app.ts
@@ -1470,11 +1416,192 @@ function createApp() {
       res.status(500).json({ error: "Internal server error" });
     }
   });
+  const WATCHIT_MOVIES_MARKER_RE = /\n?<!--WATCHIT_MOVIES:([\s\S]*?)-->\s*/gi;
+  const MOVIES_JSON_TAG_RE = /<movies_json>([\s\S]*?)<\/movies_json>/gi;
+  const MALFORMED_MOVIES_TAG_RE = /<\/?movies_json[\s\S]*$/i;
+  const stripHiddenChatMarkers = (text2) => (text2 || "").replace(WATCHIT_MOVIES_MARKER_RE, "").replace(MOVIES_JSON_TAG_RE, "").replace(MALFORMED_MOVIES_TAG_RE, "").trim();
+  const normalizeSwipeAction = (action) => {
+    if (action === "Watched") return "Watched";
+    if (action === "Watchlist") return "Watchlist";
+    if (action === "Pass" || action === "Not Watched") return "Pass";
+    return null;
+  };
+  const normalizeStoredChatMovie = (raw) => {
+    const id = raw?.id ?? raw?.movie_id;
+    const title = typeof raw?.title === "string" ? raw.title.trim() : "";
+    if (!id || !title) return null;
+    const year = typeof raw?.year === "number" ? raw.year : typeof raw?.year === "string" ? parseInt(raw.year, 10) || 0 : 0;
+    const genresList = Array.isArray(raw?.genres) ? raw.genres.filter((g) => typeof g === "string" && g.trim().length > 0) : typeof raw?.genre === "string" && raw.genre.trim() && raw.genre !== "Unknown" ? raw.genre.split(",").map((g) => g.trim()).filter(Boolean) : [];
+    const posterUrl = raw?.poster_url ?? raw?.poster ?? null;
+    const overview = typeof raw?.overview === "string" && raw.overview.trim() || typeof raw?.synopsis === "string" && raw.synopsis.trim() || "No synopsis available.";
+    const rating = typeof raw?.rating === "number" && Number.isFinite(raw.rating) ? parseFloat(raw.rating.toFixed(1)) : 0;
+    return {
+      id: String(id),
+      title,
+      year,
+      genre: genresList.join(", ") || (typeof raw?.genre === "string" && raw.genre.trim() ? raw.genre.trim() : "Unknown"),
+      genres: genresList,
+      duration: typeof raw?.duration === "string" ? raw.duration : "",
+      synopsis: overview,
+      overview,
+      poster_url: posterUrl,
+      poster: posterUrl,
+      rating,
+      imdb_id: typeof raw?.imdb_id === "string" ? raw.imdb_id : null,
+      trailer_key: typeof raw?.trailer_key === "string" ? raw.trailer_key : null
+    };
+  };
+  const extractMoviesTagFromLlmReply = (rawReply) => {
+    const refs = [];
+    const text2 = typeof rawReply === "string" ? rawReply : "";
+    const trimmed = text2.trim();
+    if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+      try {
+        const parsedObj = JSON.parse(trimmed);
+        if (parsedObj && typeof parsedObj.reply === "string") {
+          if (Array.isArray(parsedObj.recommendations)) {
+            for (const rec of parsedObj.recommendations) {
+              if (rec && typeof rec.title === "string" && rec.title.trim()) {
+                const yr = typeof rec.year === "number" ? rec.year : typeof rec.year === "string" ? parseInt(rec.year, 10) : void 0;
+                refs.push({
+                  title: rec.title.trim(),
+                  ...yr && Number.isInteger(yr) ? { year: yr } : {}
+                });
+              }
+            }
+          }
+          return {
+            cleanText: stripHiddenChatMarkers(parsedObj.reply),
+            refs: refs.slice(0, 6)
+          };
+        }
+      } catch (_) {
+      }
+    }
+    let match;
+    const tagRe = new RegExp(MOVIES_JSON_TAG_RE.source, "gi");
+    while ((match = tagRe.exec(text2)) !== null) {
+      const jsonBody = (match[1] || "").trim();
+      if (!jsonBody) continue;
+      try {
+        const parsed = JSON.parse(jsonBody);
+        const list = Array.isArray(parsed) ? parsed : [];
+        for (const item of list) {
+          if (item && typeof item.title === "string" && item.title.trim()) {
+            const yr = typeof item.year === "number" ? item.year : typeof item.year === "string" ? parseInt(item.year, 10) : void 0;
+            refs.push({
+              title: item.title.trim(),
+              ...yr && Number.isInteger(yr) ? { year: yr } : {}
+            });
+          }
+        }
+      } catch (_) {
+      }
+    }
+    return {
+      cleanText: stripHiddenChatMarkers(text2),
+      refs: refs.slice(0, 6)
+    };
+  };
+  const serializeMessageWithMovies = (cleanText, movieList) => {
+    if (!movieList || movieList.length === 0) return cleanText;
+    const safeJson = JSON.stringify(movieList).replace(/-->/g, "--\\u003e");
+    return `${cleanText}
+<!--WATCHIT_MOVIES:${safeJson}-->`;
+  };
+  const unpackStoredChatMessage = (rawContent) => {
+    const content = typeof rawContent === "string" ? rawContent : "";
+    const parsedMovies = [];
+    const markerRe = new RegExp(WATCHIT_MOVIES_MARKER_RE.source, "gi");
+    let match;
+    while ((match = markerRe.exec(content)) !== null) {
+      const jsonStr = (match[1] || "").trim();
+      if (!jsonStr) continue;
+      try {
+        const arr = JSON.parse(jsonStr);
+        if (Array.isArray(arr)) {
+          for (const item of arr) {
+            const normalized = normalizeStoredChatMovie(item);
+            if (normalized) parsedMovies.push(normalized);
+          }
+        }
+      } catch (_) {
+      }
+    }
+    if (parsedMovies.length > 0 || /<!--WATCHIT_MOVIES:/i.test(content)) {
+      return {
+        cleanText: stripHiddenChatMarkers(content),
+        movies: parsedMovies
+      };
+    }
+    const trimmed = content.trim();
+    if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+      try {
+        const legacy = JSON.parse(trimmed);
+        if (legacy && typeof legacy.reply === "string") {
+          const legacyMovies = [];
+          if (Array.isArray(legacy.recommendations)) {
+            for (const rec of legacy.recommendations) {
+              const normalized = normalizeStoredChatMovie(rec);
+              if (normalized) legacyMovies.push(normalized);
+            }
+          }
+          return {
+            cleanText: stripHiddenChatMarkers(legacy.reply),
+            movies: legacyMovies
+          };
+        }
+      } catch (_) {
+      }
+    }
+    return {
+      cleanText: stripHiddenChatMarkers(content),
+      movies: []
+    };
+  };
+  const hydrateMoviesWithUserSwipes = async (userId, movieLists) => {
+    const allIds = Array.from(
+      new Set(movieLists.flatMap((list) => list.map((m) => m.id)).filter(Boolean))
+    );
+    if (allIds.length === 0) {
+      return movieLists.map(() => []);
+    }
+    const [userSwipes, storedMovies] = await Promise.all([
+      db.select({ movieId: swipes.movieId, action: swipes.action }).from(swipes).where((0, import_drizzle_orm3.and)((0, import_drizzle_orm3.eq)(swipes.userId, userId), (0, import_drizzle_orm3.inArray)(swipes.movieId, allIds))),
+      db.select({
+        id: movies.id,
+        duration: movies.duration,
+        imdbId: movies.imdbId,
+        trailerKey: movies.trailerKey
+      }).from(movies).where((0, import_drizzle_orm3.inArray)(movies.id, allIds))
+    ]);
+    const actionById = /* @__PURE__ */ new Map();
+    for (const row of userSwipes) {
+      actionById.set(row.movieId, normalizeSwipeAction(row.action));
+    }
+    const storedById = new Map(storedMovies.map((m) => [m.id, m]));
+    return movieLists.map(
+      (list) => list.map((m) => {
+        const stored = storedById.get(m.id);
+        return {
+          ...m,
+          duration: stored?.duration || m.duration,
+          imdb_id: stored?.imdbId || m.imdb_id,
+          trailer_key: stored?.trailerKey || m.trailer_key,
+          userAction: actionById.get(m.id) ?? null
+        };
+      })
+    );
+  };
   app2.get("/api/conversations", requireAuth, async (req, res) => {
     const userId = req.user.uid;
     try {
       const convos = await db.select().from(conversations).where((0, import_drizzle_orm3.eq)(conversations.userId, userId)).orderBy((0, import_drizzle_orm3.desc)(conversations.updatedAt));
-      res.json(convos);
+      const cleanConvos = convos.map((c) => ({
+        ...c,
+        title: c.title ? stripHiddenChatMarkers(c.title) : c.title
+      }));
+      res.json(cleanConvos);
     } catch (error) {
       console.error("Get conversations error", error);
       res.status(500).json({ error: "Internal server error" });
@@ -1487,7 +1614,29 @@ function createApp() {
       const convo = (await db.select().from(conversations).where((0, import_drizzle_orm3.and)((0, import_drizzle_orm3.eq)(conversations.id, id), (0, import_drizzle_orm3.eq)(conversations.userId, userId)))).at(0);
       if (!convo) return res.status(404).json({ error: "Not found" });
       const msgs = await db.select().from(messages).where((0, import_drizzle_orm3.eq)(messages.conversationId, id)).orderBy(messages.timestamp);
-      res.json({ conversation: convo, messages: msgs });
+      const unpacked = msgs.map((m) => {
+        if (m.role !== "ai") {
+          return { msg: m, cleanText: m.content || "", movies: [] };
+        }
+        const { cleanText, movies: extractedMovies } = unpackStoredChatMessage(m.content || "");
+        return { msg: m, cleanText, movies: extractedMovies };
+      });
+      const hydratedLists = await hydrateMoviesWithUserSwipes(
+        userId,
+        unpacked.map((u) => u.movies)
+      );
+      const cleanMessages = unpacked.map((u, idx) => ({
+        ...u.msg,
+        content: u.cleanText,
+        movies: hydratedLists[idx] || []
+      }));
+      res.json({
+        conversation: {
+          ...convo,
+          title: convo.title ? stripHiddenChatMarkers(convo.title) : convo.title
+        },
+        messages: cleanMessages
+      });
     } catch (error) {
       console.error("Get conversation error", error);
       res.status(500).json({ error: "Internal server error" });
@@ -1547,35 +1696,26 @@ function createApp() {
       await db.insert(messages).values({ id: (0, import_crypto.randomUUID)(), conversationId: convId, role: "user", content: query });
       const chatHistoryResult = await db.execute(import_drizzle_orm3.sql`SELECT role, content FROM messages WHERE conversation_id = ${convId} ORDER BY timestamp ASC LIMIT 20`);
       const chatHistory = chatHistoryResult.rows || chatHistoryResult;
-      const chatHistoryStr = chatHistory.map((m) => `${m.role === "user" ? "User" : "Cine Noir"}: ${m.content}`).join("\n\n");
-      let response = await getRecommendations(user?.tasteDna || "", historyStr, query, chatHistoryStr);
-      try {
-        const parsed = JSON.parse(response);
-        if (parsed.recommendations && Array.isArray(parsed.recommendations)) {
-          for (let rec of parsed.recommendations) {
-            const cleanRecTitle = (rec.title || "").replace(/\s*[\(\[\{]\d{4}[\)\]\}]\s*$/, "").trim();
-            let m = (await db.execute(import_drizzle_orm3.sql`SELECT id, title, year, poster_url, rating FROM movies WHERE lower(title) = lower(${cleanRecTitle}) OR lower(title) = lower(${rec.title})`)).rows?.[0];
-            if (!m || !m.poster_url) {
-              const searched = await searchMovieAndSave(rec.title, rec.year);
-              if (searched) {
-                m = searched;
-              }
-            }
-            if (m) {
-              rec.movie_id = m.id;
-              rec.poster_url = m.poster_url || m.posterUrl;
-              if (m.title) rec.title = m.title;
-              if (m.year) rec.year = m.year;
-              if (m.rating) rec.rating = m.rating;
-            }
-          }
-          response = JSON.stringify(parsed);
-        }
-      } catch (e) {
-        console.error("Failed to parse recommendations", e);
-      }
-      await db.insert(messages).values({ id: (0, import_crypto.randomUUID)(), conversationId: convId, role: "ai", content: response });
-      res.json({ response, conversationId: convId });
+      const chatHistoryStr = chatHistory.map((m) => {
+        const clean = m.role === "ai" ? unpackStoredChatMessage(m.content || "").cleanText : m.content || "";
+        return `${m.role === "user" ? "User" : "Assistant"}: ${clean}`;
+      }).join("\n\n");
+      const rawLlmReply = await getRecommendations(user?.tasteDna || "", historyStr, query, chatHistoryStr);
+      const { cleanText, refs } = extractMoviesTagFromLlmReply(rawLlmReply);
+      const enrichedMovies = refs.length > 0 ? await enrichChatMovies(refs) : [];
+      const [hydratedMovies] = await hydrateMoviesWithUserSwipes(userId, [enrichedMovies]);
+      const storedContent = serializeMessageWithMovies(cleanText, enrichedMovies);
+      await db.insert(messages).values({
+        id: (0, import_crypto.randomUUID)(),
+        conversationId: convId,
+        role: "ai",
+        content: storedContent
+      });
+      res.json({
+        response: cleanText,
+        movies: hydratedMovies || [],
+        conversationId: convId
+      });
     } catch (error) {
       console.error("Chat endpoint error", error);
       res.status(500).json({ error: "Internal server error" });

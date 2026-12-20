@@ -8,15 +8,17 @@ import { randomUUID } from "crypto";
 import { requireAuth, AuthRequest } from "./server/middleware";
 import {
   loadPopularMovies,
-  searchMovieAndSave,
   fetchMovieTrailer,
   fetchMovieCredits,
   fetchMovieWatchProviders,
   discoverFilteredMovies,
   searchTMDBMovies,
   ensureMovieInDb,
+  enrichChatMovies,
   DiscoverDecade,
   MovieDiscoverFilters,
+  type SearchTMDBMovie,
+  type ChatMovieRef,
 } from "./server/tmdb";
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
@@ -598,11 +600,257 @@ export function createApp() {
     }
   });
 
+  type NormalizedSwipeAction = "Watched" | "Watchlist" | "Pass" | null;
+  type ChatMoviePayload = SearchTMDBMovie & { userAction: NormalizedSwipeAction };
+
+  const WATCHIT_MOVIES_MARKER_RE = /\n?<!--WATCHIT_MOVIES:([\s\S]*?)-->\s*/gi;
+  const MOVIES_JSON_TAG_RE = /<movies_json>([\s\S]*?)<\/movies_json>/gi;
+  const MALFORMED_MOVIES_TAG_RE = /<\/?movies_json[\s\S]*$/i;
+
+  const stripHiddenChatMarkers = (text: string): string =>
+    (text || "")
+      .replace(WATCHIT_MOVIES_MARKER_RE, "")
+      .replace(MOVIES_JSON_TAG_RE, "")
+      .replace(MALFORMED_MOVIES_TAG_RE, "")
+      .trim();
+
+  const normalizeSwipeAction = (action: string | null | undefined): NormalizedSwipeAction => {
+    if (action === "Watched") return "Watched";
+    if (action === "Watchlist") return "Watchlist";
+    if (action === "Pass" || action === "Not Watched") return "Pass";
+    return null;
+  };
+
+  const normalizeStoredChatMovie = (raw: any): SearchTMDBMovie | null => {
+    const id = raw?.id ?? raw?.movie_id;
+    const title = typeof raw?.title === "string" ? raw.title.trim() : "";
+    if (!id || !title) return null;
+
+    const year =
+      typeof raw?.year === "number"
+        ? raw.year
+        : typeof raw?.year === "string"
+        ? parseInt(raw.year, 10) || 0
+        : 0;
+    const genresList: string[] = Array.isArray(raw?.genres)
+      ? raw.genres.filter((g: any) => typeof g === "string" && g.trim().length > 0)
+      : typeof raw?.genre === "string" && raw.genre.trim() && raw.genre !== "Unknown"
+      ? raw.genre.split(",").map((g: string) => g.trim()).filter(Boolean)
+      : [];
+    const posterUrl = raw?.poster_url ?? raw?.poster ?? null;
+    const overview =
+      (typeof raw?.overview === "string" && raw.overview.trim()) ||
+      (typeof raw?.synopsis === "string" && raw.synopsis.trim()) ||
+      "No synopsis available.";
+    const rating =
+      typeof raw?.rating === "number" && Number.isFinite(raw.rating)
+        ? parseFloat(raw.rating.toFixed(1))
+        : 0;
+
+    return {
+      id: String(id),
+      title,
+      year,
+      genre: genresList.join(", ") || (typeof raw?.genre === "string" && raw.genre.trim() ? raw.genre.trim() : "Unknown"),
+      genres: genresList,
+      duration: typeof raw?.duration === "string" ? raw.duration : "",
+      synopsis: overview,
+      overview,
+      poster_url: posterUrl,
+      poster: posterUrl,
+      rating,
+      imdb_id: typeof raw?.imdb_id === "string" ? raw.imdb_id : null,
+      trailer_key: typeof raw?.trailer_key === "string" ? raw.trailer_key : null,
+    };
+  };
+
+  const extractMoviesTagFromLlmReply = (
+    rawReply: string
+  ): { cleanText: string; refs: ChatMovieRef[] } => {
+    const refs: ChatMovieRef[] = [];
+    const text = typeof rawReply === "string" ? rawReply : "";
+
+    // Backwards-safety: if a fallback model returned JSON { reply, recommendations }, unwrap cleanly
+    const trimmed = text.trim();
+    if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+      try {
+        const parsedObj = JSON.parse(trimmed);
+        if (parsedObj && typeof parsedObj.reply === "string") {
+          if (Array.isArray(parsedObj.recommendations)) {
+            for (const rec of parsedObj.recommendations) {
+              if (rec && typeof rec.title === "string" && rec.title.trim()) {
+                const yr =
+                  typeof rec.year === "number"
+                    ? rec.year
+                    : typeof rec.year === "string"
+                    ? parseInt(rec.year, 10)
+                    : undefined;
+                refs.push({
+                  title: rec.title.trim(),
+                  ...(yr && Number.isInteger(yr) ? { year: yr } : {}),
+                });
+              }
+            }
+          }
+          return {
+            cleanText: stripHiddenChatMarkers(parsedObj.reply),
+            refs: refs.slice(0, 6),
+          };
+        }
+      } catch (_) {}
+    }
+
+    let match: RegExpExecArray | null;
+    const tagRe = new RegExp(MOVIES_JSON_TAG_RE.source, "gi");
+    while ((match = tagRe.exec(text)) !== null) {
+      const jsonBody = (match[1] || "").trim();
+      if (!jsonBody) continue;
+      try {
+        const parsed = JSON.parse(jsonBody);
+        const list = Array.isArray(parsed) ? parsed : [];
+        for (const item of list) {
+          if (item && typeof item.title === "string" && item.title.trim()) {
+            const yr =
+              typeof item.year === "number"
+                ? item.year
+                : typeof item.year === "string"
+                ? parseInt(item.year, 10)
+                : undefined;
+            refs.push({
+              title: item.title.trim(),
+              ...(yr && Number.isInteger(yr) ? { year: yr } : {}),
+            });
+          }
+        }
+      } catch (_) {}
+    }
+
+    return {
+      cleanText: stripHiddenChatMarkers(text),
+      refs: refs.slice(0, 6),
+    };
+  };
+
+  const serializeMessageWithMovies = (cleanText: string, movieList: SearchTMDBMovie[]): string => {
+    if (!movieList || movieList.length === 0) return cleanText;
+    // Escape any literal "-->" so overview text can never prematurely terminate the HTML comment marker
+    const safeJson = JSON.stringify(movieList).replace(/-->/g, "--\\u003e");
+    return `${cleanText}\n<!--WATCHIT_MOVIES:${safeJson}-->`;
+  };
+
+  const unpackStoredChatMessage = (
+    rawContent: string
+  ): { cleanText: string; movies: SearchTMDBMovie[] } => {
+    const content = typeof rawContent === "string" ? rawContent : "";
+    const parsedMovies: SearchTMDBMovie[] = [];
+
+    // Check for new hidden <!--WATCHIT_MOVIES:[...]--> marker
+    const markerRe = new RegExp(WATCHIT_MOVIES_MARKER_RE.source, "gi");
+    let match: RegExpExecArray | null;
+    while ((match = markerRe.exec(content)) !== null) {
+      const jsonStr = (match[1] || "").trim();
+      if (!jsonStr) continue;
+      try {
+        const arr = JSON.parse(jsonStr);
+        if (Array.isArray(arr)) {
+          for (const item of arr) {
+            const normalized = normalizeStoredChatMovie(item);
+            if (normalized) parsedMovies.push(normalized);
+          }
+        }
+      } catch (_) {}
+    }
+
+    if (parsedMovies.length > 0 || /<!--WATCHIT_MOVIES:/i.test(content)) {
+      return {
+        cleanText: stripHiddenChatMarkers(content),
+        movies: parsedMovies,
+      };
+    }
+
+    // Legacy compatibility: unwrap historical JSON { reply, recommendations } messages cleanly
+    const trimmed = content.trim();
+    if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+      try {
+        const legacy = JSON.parse(trimmed);
+        if (legacy && typeof legacy.reply === "string") {
+          const legacyMovies: SearchTMDBMovie[] = [];
+          if (Array.isArray(legacy.recommendations)) {
+            for (const rec of legacy.recommendations) {
+              const normalized = normalizeStoredChatMovie(rec);
+              if (normalized) legacyMovies.push(normalized);
+            }
+          }
+          return {
+            cleanText: stripHiddenChatMarkers(legacy.reply),
+            movies: legacyMovies,
+          };
+        }
+      } catch (_) {}
+    }
+
+    return {
+      cleanText: stripHiddenChatMarkers(content),
+      movies: [],
+    };
+  };
+
+  const hydrateMoviesWithUserSwipes = async (
+    userId: string,
+    movieLists: SearchTMDBMovie[][]
+  ): Promise<ChatMoviePayload[][]> => {
+    const allIds = Array.from(
+      new Set(movieLists.flatMap((list) => list.map((m) => m.id)).filter(Boolean))
+    );
+    if (allIds.length === 0) {
+      return movieLists.map(() => []);
+    }
+
+    const [userSwipes, storedMovies] = await Promise.all([
+      db
+        .select({ movieId: swipes.movieId, action: swipes.action })
+        .from(swipes)
+        .where(and(eq(swipes.userId, userId), inArray(swipes.movieId, allIds))),
+      db
+        .select({
+          id: movies.id,
+          duration: movies.duration,
+          imdbId: movies.imdbId,
+          trailerKey: movies.trailerKey,
+        })
+        .from(movies)
+        .where(inArray(movies.id, allIds)),
+    ]);
+
+    const actionById = new Map<string, NormalizedSwipeAction>();
+    for (const row of userSwipes) {
+      actionById.set(row.movieId, normalizeSwipeAction(row.action));
+    }
+    const storedById = new Map(storedMovies.map((m) => [m.id, m]));
+
+    return movieLists.map((list) =>
+      list.map((m) => {
+        const stored = storedById.get(m.id);
+        return {
+          ...m,
+          duration: stored?.duration || m.duration,
+          imdb_id: stored?.imdbId || m.imdb_id,
+          trailer_key: stored?.trailerKey || m.trailer_key,
+          userAction: actionById.get(m.id) ?? null,
+        };
+      })
+    );
+  };
+
   app.get("/api/conversations", requireAuth, async (req, res) => {
     const userId = (req as AuthRequest).user!.uid;
     try {
       const convos = await db.select().from(conversations).where(eq(conversations.userId, userId)).orderBy(desc(conversations.updatedAt));
-      res.json(convos);
+      const cleanConvos = convos.map((c) => ({
+        ...c,
+        title: c.title ? stripHiddenChatMarkers(c.title) : c.title,
+      }));
+      res.json(cleanConvos);
     } catch (error) {
       console.error("Get conversations error", error);
       res.status(500).json({ error: "Internal server error" });
@@ -616,7 +864,33 @@ export function createApp() {
       const convo = (await db.select().from(conversations).where(and(eq(conversations.id, id), eq(conversations.userId, userId)))).at(0);
       if (!convo) return res.status(404).json({ error: "Not found" });
       const msgs = await db.select().from(messages).where(eq(messages.conversationId, id)).orderBy(messages.timestamp);
-      res.json({ conversation: convo, messages: msgs });
+
+      const unpacked = msgs.map((m) => {
+        if (m.role !== "ai") {
+          return { msg: m, cleanText: m.content || "", movies: [] as SearchTMDBMovie[] };
+        }
+        const { cleanText, movies: extractedMovies } = unpackStoredChatMessage(m.content || "");
+        return { msg: m, cleanText, movies: extractedMovies };
+      });
+
+      const hydratedLists = await hydrateMoviesWithUserSwipes(
+        userId,
+        unpacked.map((u) => u.movies)
+      );
+
+      const cleanMessages = unpacked.map((u, idx) => ({
+        ...u.msg,
+        content: u.cleanText,
+        movies: hydratedLists[idx] || [],
+      }));
+
+      res.json({
+        conversation: {
+          ...convo,
+          title: convo.title ? stripHiddenChatMarkers(convo.title) : convo.title,
+        },
+        messages: cleanMessages,
+      });
     } catch (error) {
       console.error("Get conversation error", error);
       res.status(500).json({ error: "Internal server error" });
@@ -710,39 +984,32 @@ export function createApp() {
 
       const chatHistoryResult = await db.execute(sql`SELECT role, content FROM messages WHERE conversation_id = ${convId} ORDER BY timestamp ASC LIMIT 20`);
       const chatHistory = (chatHistoryResult.rows || chatHistoryResult) as any[];
-      const chatHistoryStr = chatHistory.map(m => `${m.role === 'user' ? 'User' : 'Cine Noir'}: ${m.content}`).join('\n\n');
+      const chatHistoryStr = chatHistory
+        .map((m) => {
+          const clean = m.role === "ai" ? unpackStoredChatMessage(m.content || "").cleanText : (m.content || "");
+          return `${m.role === "user" ? "User" : "Assistant"}: ${clean}`;
+        })
+        .join("\n\n");
 
-      let response = await getRecommendations(user?.tasteDna || "", historyStr, query, chatHistoryStr);
-      
-      try {
-        const parsed = JSON.parse(response);
-        if (parsed.recommendations && Array.isArray(parsed.recommendations)) {
-          for (let rec of parsed.recommendations) {
-            const cleanRecTitle = (rec.title || '').replace(/\s*[\(\[\{]\d{4}[\)\]\}]\s*$/, '').trim();
-            let m = (await db.execute(sql`SELECT id, title, year, poster_url, rating FROM movies WHERE lower(title) = lower(${cleanRecTitle}) OR lower(title) = lower(${rec.title})`)).rows?.[0] as any;
-            if (!m || !m.poster_url) {
-              const searched = await searchMovieAndSave(rec.title, rec.year);
-              if (searched) {
-                m = searched;
-              }
-            }
-            if (m) {
-              rec.movie_id = m.id;
-              rec.poster_url = m.poster_url || m.posterUrl;
-              if (m.title) rec.title = m.title;
-              if (m.year) rec.year = m.year;
-              if (m.rating) rec.rating = m.rating;
-            }
-          }
-          response = JSON.stringify(parsed);
-        }
-      } catch (e) {
-        console.error("Failed to parse recommendations", e);
-      }
-      
-      await db.insert(messages).values({ id: randomUUID(), conversationId: convId, role: 'ai', content: response });
+      const rawLlmReply = await getRecommendations(user?.tasteDna || "", historyStr, query, chatHistoryStr);
+      const { cleanText, refs } = extractMoviesTagFromLlmReply(rawLlmReply);
 
-      res.json({ response, conversationId: convId });
+      const enrichedMovies = refs.length > 0 ? await enrichChatMovies(refs) : [];
+      const [hydratedMovies] = await hydrateMoviesWithUserSwipes(userId, [enrichedMovies]);
+
+      const storedContent = serializeMessageWithMovies(cleanText, enrichedMovies);
+      await db.insert(messages).values({
+        id: randomUUID(),
+        conversationId: convId,
+        role: "ai",
+        content: storedContent,
+      });
+
+      res.json({
+        response: cleanText,
+        movies: hydratedMovies || [],
+        conversationId: convId,
+      });
     } catch (error) {
       console.error("Chat endpoint error", error);
       res.status(500).json({ error: "Internal server error" });

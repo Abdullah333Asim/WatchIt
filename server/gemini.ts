@@ -1,4 +1,4 @@
-import { GoogleGenAI, Type } from "@google/genai";
+import { GoogleGenAI } from "@google/genai";
 import OpenAI from "openai";
 import dotenv from "dotenv";
 
@@ -26,36 +26,29 @@ export async function getRecommendations(
   query: string,
   chatHistoryText: string = ""
 ) {
+  const safePreferences = (preferences || "").replace(/[\r\n\t]+/g, " ").slice(0, 600);
   const safeHistory = (history || "").replace(/[\r\n\t]+/g, " ").slice(0, 1000);
   const safeQuery = (query || "").replace(/[\r\n\t]+/g, " ").slice(0, 500);
-  const safeChatHistory = (chatHistoryText || "").slice(0, 2000);
+  const safeChatHistory = (chatHistoryText || "").slice(0, 2400);
 
   const prompt = `
-    You are Cine Noir, a friendly, semi-formal movie recommender.
-    User's Recently Swiped/Watched History (DO NOT recommend these again): ${safeHistory}
-    
-    Previous Conversation:
-    ${safeChatHistory}
-    
-    User Request: ${safeQuery}
-    
-    Provide highly specific movie/show recommendations based on their watched history and request. 
-    Focus on the "vibe" and specific artistic preferences.
-    Act as if you are a sophisticated curator in a dark, atmospheric theater lobby.
+You are WatchIt's AI cinema curator — knowledgeable, concise, and perceptive, speaking naturally like a sharp cinephile in a dark screening room.
 
-    You MUST respond with valid JSON in the following format:
-    {
-      "reply": "Your conversational reply to the user, spoken as Cine Noir.",
-      "recommendations": [
-        {
-          "title": "Movie title",
-          "year": "Release year",
-          "synopsis": "Brief synopsis",
-          "why_it_matches": "Why it matches their taste"
-        }
-      ]
-    }
-  `;
+User's Taste Notes: ${safePreferences || "Not specified yet."}
+User's Recently Logged Movies (DO NOT recommend these again): ${safeHistory || "None yet."}
+
+Previous Conversation:
+${safeChatHistory || "None."}
+
+User Message: ${safeQuery}
+
+Response Rules:
+1. Write a natural, well-paced conversational reply in clean Markdown. Never output raw JSON in the prose or mention any hidden tags.
+2. Whenever you recommend specific movies, append a single machine-readable block at the VERY END of your reply with the exact format:
+<movies_json>[{"title":"Movie Title","year":2010}]</movies_json>
+3. Include at most 6 movies in <movies_json>. Use exact canonical English titles and 4-digit integer release years.
+4. For general conversation, film analysis, or follow-up questions that do NOT recommend specific films, OMIT the <movies_json> tag completely.
+`.trim();
 
   const fetchGemini = async () => {
     if (!ai) {
@@ -64,33 +57,6 @@ export async function getRecommendations(
     const response = await ai.models.generateContent({
       model: process.env.GEMINI_MODEL || "gemini-3.8-flash",
       contents: prompt,
-      config: {
-        responseMimeType: "application/json",
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            reply: {
-              type: Type.STRING,
-              description: "Your conversational reply to the user, spoken as Cine Noir.",
-            },
-            recommendations: {
-              type: Type.ARRAY,
-              description: "A list of movie recommendations.",
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  title: { type: Type.STRING, description: "Movie title" },
-                  year: { type: Type.STRING, description: "Release year" },
-                  synopsis: { type: Type.STRING, description: "Brief synopsis" },
-                  why_it_matches: { type: Type.STRING, description: "Why it matches their taste" },
-                },
-                required: ["title", "year", "synopsis", "why_it_matches"],
-              },
-            },
-          },
-          required: ["reply", "recommendations"],
-        },
-      },
     });
 
     if (!response.text) {
@@ -116,7 +82,6 @@ export async function getRecommendations(
     const response = await openrouter.chat.completions.create({
       model: process.env.OPENROUTER_MODEL || "meta-llama/llama-3.1-8b-instruct",
       messages: [{ role: "user", content: prompt }],
-      response_format: { type: "json_object" },
       temperature: 0.7,
     });
 
@@ -128,29 +93,15 @@ export async function getRecommendations(
   };
 
   const fetchLocalVault = () => {
-    return JSON.stringify({
-      reply: "The external cinema networks are temporarily clouded, but my private vault is open. Here are some timeless, atmospheric selections matching your taste while the connection re-establishes.",
-      recommendations: [
-        {
-          title: "Blade Runner 2049",
-          year: "2017",
-          synopsis: "A young blade runner's discovery of a long-buried secret leads him to track down former blade runner Rick Deckard.",
-          why_it_matches: "A supreme atmospheric noir with mesmerizing neo-classical visuals."
-        },
-        {
-          title: "Drive",
-          year: "2011",
-          synopsis: "A mysterious Hollywood stuntman and mechanic who moonlights as a getaway driver finds himself in trouble when he helps out his neighbor.",
-          why_it_matches: "Hypnotic synthwave neo-noir with razor-sharp direction."
-        },
-        {
-          title: "Chinatown",
-          year: "1974",
-          synopsis: "A private detective hired to expose an adulterer finds himself caught in a web of deceit, corruption, and murder.",
-          why_it_matches: "The quintessential hardboiled detective mystery that defines the noir ethos."
-        }
-      ]
-    });
+    return [
+      "The projection booth hit a brief snag, so I pulled three atmospheric staples from the archive while the line clears:",
+      "",
+      "- **Blade Runner 2049** (2017) — Monumental neo-noir sci-fi with hypnotic pacing and unforgettable cinematography.",
+      "- **Drive** (2011) — Razor-sharp Los Angeles nighttime thriller steeped in tension and restraint.",
+      "- **Chinatown** (1974) — The gold standard of sun-bleached detective mystery.",
+      "",
+      '<movies_json>[{"title":"Blade Runner 2049","year":2017},{"title":"Drive","year":2011},{"title":"Chinatown","year":1974}]</movies_json>',
+    ].join("\n");
   };
 
   try {
