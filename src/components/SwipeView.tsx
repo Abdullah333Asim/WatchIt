@@ -1,5 +1,5 @@
-import { useState, useEffect, useRef } from "react";
-import { motion, useMotionValue, useTransform, useAnimation, AnimatePresence } from "motion/react";
+import { useState, useEffect, useRef, useCallback } from "react";
+import { motion, useMotionValue, useTransform, useAnimation, AnimatePresence, useReducedMotion } from "motion/react";
 import { Star, ArrowLeft, ArrowRight, ArrowUp, ArrowDown, X, RotateCcw, Play } from "lucide-react";
 import { extractDominantColor } from "../lib/color";
 import { fetchWithUser } from "../lib/api";
@@ -18,10 +18,23 @@ interface Movie {
   trailer_key?: string | null;
 }
 
+type SwipeAction = 'Watched' | 'Pass' | 'Watchlist' | 'Not Interested';
+
+interface SwipeHistoryEntry {
+  movieId: string;
+  title: string;
+  action: SwipeAction;
+  previousIndex: number;
+}
+
+const MAX_UNDO_HISTORY = 15;
+
 let cachedMovies: Movie[] = [];
 let cachedCurrentIndex: number = 0;
 let cachedPage: number = 1;
 let initialFetched: boolean = false;
+let cachedSwipeHistory: SwipeHistoryEntry[] = [];
+const cachedInFlightSwipes = new Map<string, Promise<any>>();
 
 const preloadMovies = async () => {
   if (initialFetched) return;
@@ -54,6 +67,32 @@ export default function SwipeView({ onColorExtracted }: { onColorExtracted: (col
   const [isFetching, setIsFetching] = useState(false);
   const [currentTrailerKey, setCurrentTrailerKey] = useState<string | null>(null);
   const [activeTrailerKey, setActiveTrailerKey] = useState<string | null>(null);
+  const [swipeHistory, setSwipeHistory] = useState<SwipeHistoryEntry[]>(cachedSwipeHistory);
+  const [rewindCard, setRewindCard] = useState<{ movieId: string; action: SwipeAction } | null>(null);
+  const [undoToast, setUndoToast] = useState<{ id: number; title: string } | null>(null);
+
+  const inFlightSwipesRef = useRef<Map<string, Promise<any>>>(cachedInFlightSwipes);
+  const swipeHistoryRef = useRef<SwipeHistoryEntry[]>(swipeHistory);
+  const currentIndexRef = useRef<number>(currentIndex);
+  const isSwipingRef = useRef<boolean>(false);
+  const undoToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    swipeHistoryRef.current = swipeHistory;
+    cachedSwipeHistory = swipeHistory;
+  }, [swipeHistory]);
+
+  useEffect(() => {
+    currentIndexRef.current = currentIndex;
+  }, [currentIndex]);
+
+  useEffect(() => {
+    return () => {
+      if (undoToastTimerRef.current) {
+        clearTimeout(undoToastTimerRef.current);
+      }
+    };
+  }, []);
 
   usePageMetaOverride(
     selectedMovie?.title ? `${selectedMovie.title} · WatchIt` : null,
@@ -189,35 +228,149 @@ export default function SwipeView({ onColorExtracted }: { onColorExtracted: (col
     fetchMovies(page);
   }, [page]);
 
-  const handleSwipe = async (action: 'Watched' | 'Pass' | 'Watchlist' | 'Not Interested') => {
-    const currentMovie = movies[currentIndex];
+  const enqueueSwipeMutation = useCallback((movieId: string, task: () => Promise<any>) => {
+    const prev = inFlightSwipesRef.current.get(movieId) ?? Promise.resolve();
+    const next = prev
+      .catch(() => {})
+      .then(task)
+      .finally(() => {
+        if (inFlightSwipesRef.current.get(movieId) === next) {
+          inFlightSwipesRef.current.delete(movieId);
+        }
+      });
+    inFlightSwipesRef.current.set(movieId, next);
+    return next;
+  }, []);
+
+  const showUndoToast = useCallback((title: string) => {
+    if (undoToastTimerRef.current) {
+      clearTimeout(undoToastTimerRef.current);
+    }
+    setUndoToast({ id: Date.now(), title });
+    undoToastTimerRef.current = setTimeout(() => {
+      setUndoToast(null);
+      undoToastTimerRef.current = null;
+    }, 1800);
+  }, []);
+
+  const handleSwipe = useCallback((action: SwipeAction) => {
+    const idx = currentIndexRef.current;
+    const currentMovie = movies[idx];
     if (!currentMovie) return;
 
-    fetchWithUser('/api/swipe', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ movieId: currentMovie.id, action })
-    })
-      .then(res => {
-        if (res.ok) {
-          window.dispatchEvent(new CustomEvent('watchit:swipe-saved', { detail: { movieId: currentMovie.id, action } }));
-        }
-      })
-      .catch(err => {
-        console.error("Swipe request error:", err);
-      });
+    const historyEntry: SwipeHistoryEntry = {
+      movieId: currentMovie.id,
+      title: currentMovie.title,
+      action,
+      previousIndex: idx,
+    };
 
-    setCurrentIndex(prev => {
-      const nextIdx = prev + 1;
-      // Pre-fetch next batch of movies when 6 or fewer cards remain in queue
-      if (movies.length - nextIdx <= 6 && !isFetchingRef.current) {
-        setPage(p => p + 1);
-      }
-      return nextIdx;
+    setSwipeHistory(prev => {
+      const updated = [...prev, historyEntry].slice(-MAX_UNDO_HISTORY);
+      swipeHistoryRef.current = updated;
+      cachedSwipeHistory = updated;
+      return updated;
     });
-  };
+    setRewindCard(null);
+
+    enqueueSwipeMutation(currentMovie.id, () =>
+      fetchWithUser('/api/swipe', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ movieId: currentMovie.id, action })
+      })
+        .then(res => {
+          if (res.ok) {
+            window.dispatchEvent(new CustomEvent('watchit:swipe-saved', { detail: { movieId: currentMovie.id, action } }));
+          }
+        })
+        .catch(err => {
+          console.error("Swipe request error:", err);
+        })
+    );
+
+    const nextIdx = idx + 1;
+    cachedCurrentIndex = nextIdx;
+    currentIndexRef.current = nextIdx;
+    setCurrentIndex(nextIdx);
+
+    // Pre-fetch next batch of movies when 6 or fewer cards remain in queue
+    if (movies.length - nextIdx <= 6 && !isFetchingRef.current) {
+      setPage(p => p + 1);
+    }
+  }, [movies, enqueueSwipeMutation]);
+
+  const handleUndo = useCallback(() => {
+    if (isSwipingRef.current) return;
+    const history = swipeHistoryRef.current;
+    if (history.length === 0) return;
+
+    const lastEntry = history[history.length - 1];
+    const remaining = history.slice(0, -1);
+
+    swipeHistoryRef.current = remaining;
+    cachedSwipeHistory = remaining;
+    setSwipeHistory(remaining);
+
+    setRewindCard({ movieId: lastEntry.movieId, action: lastEntry.action });
+    cachedCurrentIndex = lastEntry.previousIndex;
+    currentIndexRef.current = lastEntry.previousIndex;
+    setCurrentIndex(lastEntry.previousIndex);
+    showUndoToast(lastEntry.title);
+
+    // Await any in-flight POST for this movie before sending DELETE so DELETE can never overtake POST
+    enqueueSwipeMutation(lastEntry.movieId, () =>
+      fetchWithUser(`/api/swipe/${encodeURIComponent(lastEntry.movieId)}`, {
+        method: 'DELETE',
+      })
+        .then(res => {
+          if (res.ok) {
+            window.dispatchEvent(new CustomEvent('watchit:swipe-saved', { detail: { movieId: lastEntry.movieId, action: 'Undo' } }));
+          }
+        })
+        .catch(err => {
+          console.error("Undo swipe request error:", err);
+        })
+    );
+  }, [enqueueSwipeMutation, showUndoToast]);
+
+  const handleRewindComplete = useCallback((movieId: string) => {
+    setRewindCard(prev => (prev && prev.movieId === movieId ? null : prev));
+  }, []);
+
+  const handleSwipeStateChange = useCallback((swiping: boolean) => {
+    isSwipingRef.current = swiping;
+  }, []);
+
+  // Keyboard shortcuts for Undo: Z / Ctrl+Z / Cmd+Z / Backspace
+  useEffect(() => {
+    const handleUndoKeyDown = (e: KeyboardEvent) => {
+      if (selectedMovie || activeTrailerKey) return;
+      if (isSwipingRef.current) return;
+      if (
+        e.target instanceof HTMLInputElement ||
+        e.target instanceof HTMLTextAreaElement ||
+        e.target instanceof HTMLSelectElement ||
+        (e.target instanceof HTMLElement && e.target.isContentEditable)
+      ) {
+        return;
+      }
+
+      const isZKey = (e.key === 'z' || e.key === 'Z') && !e.altKey;
+      const isBackspace = e.key === 'Backspace' && !e.ctrlKey && !e.metaKey && !e.altKey;
+
+      if ((isZKey || isBackspace) && swipeHistoryRef.current.length > 0) {
+        e.preventDefault();
+        handleUndo();
+      }
+    };
+
+    window.addEventListener('keydown', handleUndoKeyDown);
+    return () => window.removeEventListener('keydown', handleUndoKeyDown);
+  }, [selectedMovie, activeTrailerKey, handleUndo]);
 
   const stackMovies = movies.slice(currentIndex, currentIndex + 3);
+  const canUndo = swipeHistory.length > 0;
 
   // Automatically request next batch if stack runs empty and not currently fetching
   useEffect(() => {
@@ -226,42 +379,34 @@ export default function SwipeView({ onColorExtracted }: { onColorExtracted: (col
     }
   }, [stackMovies.length, loading, isFetching]);
 
-  if (loading || (stackMovies.length === 0 && isFetching)) return (
-    <div className="flex flex-col items-center justify-center h-[calc(100dvh-160px-env(safe-area-inset-top)-env(safe-area-inset-bottom))] md:h-[calc(100dvh-168px)]">
-      <motion.div 
-        animate={{ rotate: 360 }}
-        transition={{ repeat: Infinity, duration: 2, ease: "linear" }}
-        className="w-12 h-12 border-4 border-white/10 border-t-[#c9c6c5] rounded-full mb-3"
-      />
-      <p className="text-white/40 text-xs font-medium animate-pulse">Loading fresh movies...</p>
-    </div>
-  );
-
-  if (stackMovies.length === 0) return (
-    <div className="flex flex-col items-center justify-center h-[calc(100dvh-160px-env(safe-area-inset-top)-env(safe-area-inset-bottom))] md:h-[calc(100dvh-168px)] px-6 text-center">
-      <h2 className="text-2xl font-display font-bold mb-2">That's a wrap!</h2>
-      <p className="text-white/60 mb-5 max-w-xs">No movies currently in your queue. You can try loading more or head to the chat tab.</p>
-      <button
-        onClick={() => {
-          setLoading(true);
-          cachedMovies = [];
-          cachedCurrentIndex = 0;
-          initialFetched = false;
-          lastFetchedPage.current = 0;
-          setCurrentIndex(0);
-          setMovies([]);
-          setPage(p => p + 1);
-        }}
-        className="px-5 py-2.5 bg-white/10 hover:bg-white/20 text-white rounded-xl text-sm font-semibold transition-all border border-white/10 active:scale-95 flex items-center gap-2 cursor-pointer shadow-lg"
-      >
-        <RotateCcw className="w-4 h-4" /> Load Movies
-      </button>
-    </div>
-  );
+  const isLoadingDeck = loading || (stackMovies.length === 0 && isFetching);
+  const isEmptyDeck = !isLoadingDeck && stackMovies.length === 0;
 
   return (
     <div className="relative max-w-md mx-auto px-6 pt-2 h-[calc(100dvh-160px-env(safe-area-inset-top)-env(safe-area-inset-bottom))] md:h-[calc(100dvh-168px)] flex flex-col justify-between overflow-visible">
       <h1 className="sr-only">Swipe & Discover AI Movie Recommendations</h1>
+
+      {/* Rewind Micro-Toast */}
+      <AnimatePresence>
+        {undoToast && (
+          <motion.div
+            key={undoToast.id}
+            role="status"
+            aria-live="polite"
+            aria-atomic="true"
+            initial={{ opacity: 0, y: -10, scale: 0.95 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: -8, scale: 0.95 }}
+            transition={{ duration: 0.2 }}
+            className="fixed top-[calc(4.25rem+env(safe-area-inset-top))] left-1/2 -translate-x-1/2 z-[70] pointer-events-none max-w-[88vw]"
+          >
+            <div className="bg-[#161616]/90 backdrop-blur-xl border border-white/15 text-white/90 text-xs font-medium px-3.5 py-1.5 rounded-full shadow-2xl flex items-center gap-2">
+              <RotateCcw className="w-3.5 h-3.5 text-yellow-400 shrink-0" aria-hidden="true" />
+              <span className="truncate">Rewound · {undoToast.title}</span>
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       {/* Keyboard Shortcuts Guide (Desktop Only) */}
       <div className="hidden md:flex flex-col fixed left-8 top-1/2 -translate-y-1/2 gap-2 text-white/50 z-50 pointer-events-none">
@@ -294,41 +439,123 @@ export default function SwipeView({ onColorExtracted }: { onColorExtracted: (col
           </div>
           <span className="text-[10px] font-medium text-[#00dce5]">Watched</span>
         </div>
+        <div className="flex items-center gap-2 pt-1 mt-0.5 border-t border-white/10">
+          <div className="flex gap-1">
+            <kbd className="w-6 h-6 flex items-center justify-center bg-white/5 rounded border border-white/10 font-mono text-[10px] text-white shadow-lg">Z</kbd>
+          </div>
+          <span className="text-[10px] font-medium text-yellow-400">Undo</span>
+        </div>
       </div>
 
-      {/* Mobile Floating Side Indicators (Isolated from card layout flow) */}
-      <div className="md:hidden pointer-events-none absolute left-2 sm:left-4 top-1/2 -translate-y-1/2 z-40 flex flex-col items-center gap-1 text-white/50 animate-pulse">
-        <ArrowLeft className="w-5 h-5 mb-0.5 animate-bounce" />
-        <span className="text-[10px] font-bold tracking-wider uppercase text-center leading-tight">NOT<br/>WATCHED</span>
+      {/* Top Row: Mobile Swipe-Up Hint + Top-Right Circular Rewind Button */}
+      <div className="relative flex items-center justify-between md:justify-end gap-2 mb-2 shrink-0 min-h-[40px]">
+        {!isLoadingDeck && !isEmptyDeck ? (
+          <div className="flex-1 min-w-0 flex justify-start sm:justify-center items-center gap-1.5 text-white/50 text-[11px] font-bold uppercase tracking-wider animate-pulse md:hidden sm:pl-10">
+            <ArrowUp className="w-3.5 h-3.5 animate-bounce shrink-0" aria-hidden="true" />
+            <span className="truncate">Swipe up to add to watchlist</span>
+          </div>
+        ) : (
+          <div className="flex-1 md:hidden" />
+        )}
+
+        <button
+          type="button"
+          onClick={handleUndo}
+          disabled={!canUndo}
+          aria-label={canUndo ? "Undo last swipe" : "No swipes to undo"}
+          title={canUndo ? "Undo last swipe (Z)" : "No swipes to undo"}
+          className={`w-10 h-10 sm:w-11 sm:h-11 rounded-full bg-white/5 hover:bg-white/15 border border-white/10 backdrop-blur-md text-white/85 hover:text-white flex items-center justify-center shadow-lg transition-all shrink-0 focus-visible:outline-2 focus-visible:outline-white/70 focus-visible:outline-offset-2 ${
+            canUndo
+              ? "cursor-pointer active:scale-95"
+              : "opacity-30 pointer-events-none"
+          }`}
+        >
+          <RotateCcw className="w-4 h-4 sm:w-[18px] sm:h-[18px]" aria-hidden="true" />
+        </button>
       </div>
 
-      <div className="md:hidden pointer-events-none absolute right-2 sm:right-4 top-1/2 -translate-y-1/2 z-40 flex flex-col items-center gap-1 text-white/50 animate-pulse">
-        <ArrowRight className="w-5 h-5 mb-0.5 animate-bounce" />
-        <span className="text-[10px] font-bold tracking-wider uppercase text-center leading-tight">WATCHED</span>
-      </div>
+      {isLoadingDeck ? (
+        <div className="flex-1 flex flex-col items-center justify-center">
+          <motion.div 
+            animate={{ rotate: 360 }}
+            transition={{ repeat: Infinity, duration: 2, ease: "linear" }}
+            className="w-12 h-12 border-4 border-white/10 border-t-[#c9c6c5] rounded-full mb-3"
+          />
+          <p className="text-white/40 text-xs font-medium animate-pulse">Loading fresh movies...</p>
+        </div>
+      ) : isEmptyDeck ? (
+        <div className="flex-1 flex flex-col items-center justify-center px-2 text-center">
+          <h2 className="text-2xl font-display font-bold mb-2">That's a wrap!</h2>
+          <p className="text-white/60 mb-5 max-w-xs">No movies currently in your queue. You can try loading more or head to the chat tab.</p>
+          <div className="flex flex-wrap items-center justify-center gap-2.5">
+            {canUndo && (
+              <button
+                type="button"
+                onClick={handleUndo}
+                className="px-5 py-2.5 bg-white/5 hover:bg-white/15 text-yellow-400 rounded-xl text-sm font-semibold transition-all border border-yellow-400/25 active:scale-95 flex items-center gap-2 cursor-pointer shadow-lg"
+              >
+                <RotateCcw className="w-4 h-4" aria-hidden="true" /> Undo Last Swipe
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                setLoading(true);
+                cachedMovies = [];
+                cachedCurrentIndex = 0;
+                currentIndexRef.current = 0;
+                cachedSwipeHistory = [];
+                swipeHistoryRef.current = [];
+                setSwipeHistory([]);
+                setRewindCard(null);
+                initialFetched = false;
+                lastFetchedPage.current = 0;
+                setCurrentIndex(0);
+                setMovies([]);
+                setPage(p => p + 1);
+              }}
+              className="px-5 py-2.5 bg-white/10 hover:bg-white/20 text-white rounded-xl text-sm font-semibold transition-all border border-white/10 active:scale-95 flex items-center gap-2 cursor-pointer shadow-lg"
+            >
+              <RotateCcw className="w-4 h-4" aria-hidden="true" /> Load Movies
+            </button>
+          </div>
+        </div>
+      ) : (
+        <>
+          {/* Mobile Floating Side Indicators (Isolated from card layout flow) */}
+          <div className="md:hidden pointer-events-none absolute left-2 sm:left-4 top-1/2 -translate-y-1/2 z-40 flex flex-col items-center gap-1 text-white/50 animate-pulse">
+            <ArrowLeft className="w-5 h-5 mb-0.5 animate-bounce" />
+            <span className="text-[10px] font-bold tracking-wider uppercase text-center leading-tight">NOT<br/>WATCHED</span>
+          </div>
 
-      <div className="flex justify-center items-center gap-2 mb-2 text-white/50 text-xs font-bold uppercase tracking-wider animate-pulse pt-2 md:hidden shrink-0">
-        <ArrowUp className="w-4 h-4 animate-bounce" />
-        <span>Swipe up to add to watchlist</span>
-      </div>
+          <div className="md:hidden pointer-events-none absolute right-2 sm:right-4 top-1/2 -translate-y-1/2 z-40 flex flex-col items-center gap-1 text-white/50 animate-pulse">
+            <ArrowRight className="w-5 h-5 mb-0.5 animate-bounce" />
+            <span className="text-[10px] font-bold tracking-wider uppercase text-center leading-tight">WATCHED</span>
+          </div>
 
-      {/* 3-Card Stack Container with strictly defined flex bounds */}
-      <div className="relative w-full flex-1 min-h-0 max-h-[600px] flex items-center justify-center perspective-1000 my-auto overflow-visible">
-        {stackMovies.slice().reverse().map((m, revIdx) => {
-          const stackIndex = stackMovies.length - 1 - revIdx;
-          return (
-            <Card 
-              key={m.id}
-              movie={m} 
-              stackIndex={stackIndex}
-              onSwipe={handleSwipe} 
-              onColorExtracted={onColorExtracted}
-              onClick={() => handleSelectMovie(m)}
-              isActive={!selectedMovie}
-            />
-          );
-        })}
-      </div>
+          {/* 3-Card Stack Container with strictly defined flex bounds */}
+          <div className="relative w-full flex-1 min-h-0 max-h-[600px] flex items-center justify-center perspective-1000 my-auto overflow-visible">
+            {stackMovies.slice().reverse().map((m, revIdx) => {
+              const stackIndex = stackMovies.length - 1 - revIdx;
+              const isRewoundCard = rewindCard?.movieId === m.id;
+              return (
+                <Card 
+                  key={m.id}
+                  movie={m} 
+                  stackIndex={stackIndex}
+                  onSwipe={handleSwipe} 
+                  onColorExtracted={onColorExtracted}
+                  onClick={() => handleSelectMovie(m)}
+                  isActive={!selectedMovie}
+                  rewindFromAction={isRewoundCard ? rewindCard.action : null}
+                  onRewindComplete={handleRewindComplete}
+                  onSwipeStateChange={handleSwipeStateChange}
+                />
+              );
+            })}
+          </div>
+        </>
+      )}
 
       <AnimatePresence>
         {selectedMovie && (
@@ -474,15 +701,22 @@ function Card({
   onSwipe, 
   onColorExtracted, 
   onClick, 
-  isActive = true 
+  isActive = true,
+  rewindFromAction = null,
+  onRewindComplete,
+  onSwipeStateChange,
 }: { 
   movie: Movie; 
   stackIndex: number; 
-  onSwipe: (action: 'Watched' | 'Pass' | 'Watchlist' | 'Not Interested') => void; 
+  onSwipe: (action: SwipeAction) => void; 
   onColorExtracted: (color: string) => void; 
   onClick?: () => void; 
-  isActive?: boolean; 
+  isActive?: boolean;
+  rewindFromAction?: SwipeAction | null;
+  onRewindComplete?: (movieId: string) => void;
+  onSwipeStateChange?: (swiping: boolean) => void;
 }) {
+  const prefersReducedMotion = useReducedMotion();
   const isTop = stackIndex === 0;
   const canInteract = isTop && isActive;
 
@@ -503,13 +737,29 @@ function Card({
   const isDragging = useRef(false);
 
   useEffect(() => {
+    return () => {
+      if (isDragging.current) {
+        onSwipeStateChange?.(false);
+      }
+    };
+  }, [onSwipeStateChange]);
+
+  useEffect(() => {
     if (!canInteract) return;
 
     const handleKeyDown = async (e: KeyboardEvent) => {
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+      if (
+        e.target instanceof HTMLInputElement ||
+        e.target instanceof HTMLTextAreaElement ||
+        e.target instanceof HTMLSelectElement ||
+        (e.target instanceof HTMLElement && e.target.isContentEditable)
+      ) {
+        return;
+      }
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
       if (isDragging.current) return;
 
-      let action: 'Watched' | 'Pass' | 'Watchlist' | 'Not Interested' | null = null;
+      let action: SwipeAction | null = null;
       let targetX = 0;
       let targetY = 0;
 
@@ -544,13 +794,15 @@ function Card({
 
       e.preventDefault();
       isDragging.current = true;
+      onSwipeStateChange?.(true);
       await controls.start({ x: targetX, y: targetY, transition: { duration: 0.3 } });
+      onSwipeStateChange?.(false);
       onSwipe(action);
     };
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [canInteract, onSwipe, controls]);
+  }, [canInteract, onSwipe, controls, onSwipeStateChange]);
 
   useEffect(() => {
     if (isTop && imgRef.current) {
@@ -559,23 +811,33 @@ function Card({
   }, [movie.poster_url, isTop, onColorExtracted]);
 
   const handleDragEnd = async (_: any, info: any) => {
-    setTimeout(() => {
-      isDragging.current = false;
-    }, 100);
+    let swipedAction: SwipeAction | null = null;
+    let target: { x?: number; y?: number } | null = null;
 
     if (info.offset.x > 75) {
-      await controls.start({ x: 1000, transition: { duration: 0.3 } });
-      onSwipe('Watched');
+      swipedAction = 'Watched';
+      target = { x: 1000 };
     } else if (info.offset.x < -75) {
-      await controls.start({ x: -1000, transition: { duration: 0.3 } });
-      onSwipe('Pass');
+      swipedAction = 'Pass';
+      target = { x: -1000 };
     } else if (info.offset.y < -75) {
-      await controls.start({ y: -1000, transition: { duration: 0.3 } });
-      onSwipe('Watchlist');
+      swipedAction = 'Watchlist';
+      target = { y: -1000 };
     } else if (info.offset.y > 75) {
-      await controls.start({ y: 1000, transition: { duration: 0.3 } });
-      onSwipe('Not Interested');
+      swipedAction = 'Not Interested';
+      target = { y: 1000 };
+    }
+
+    if (swipedAction && target) {
+      await controls.start({ ...target, transition: { duration: 0.3 } });
+      isDragging.current = false;
+      onSwipeStateChange?.(false);
+      onSwipe(swipedAction);
     } else {
+      setTimeout(() => {
+        isDragging.current = false;
+      }, 100);
+      onSwipeStateChange?.(false);
       controls.start({ x: 0, y: 0, transition: { type: "spring", stiffness: 300, damping: 20 } });
     }
   };
@@ -587,6 +849,24 @@ function Card({
   const targetRotate = stackIndex === 0 ? 0 : stackIndex === 1 ? -4 : 3;
   const targetOpacity = stackIndex === 2 ? 0.75 : stackIndex === 1 ? 0.9 : 1;
 
+  // Reverse fly-in initial offset only for the specific card being rewound
+  const rewindInitial = (() => {
+    if (!rewindFromAction) return null;
+    if (prefersReducedMotion) {
+      return { scale: targetScale, x: targetX, y: targetY, rotate: targetRotate, opacity: 0 };
+    }
+    switch (rewindFromAction) {
+      case 'Watched':
+        return { scale: 0.94, x: 320, y: 0, rotate: 15, opacity: 0 };
+      case 'Pass':
+        return { scale: 0.94, x: -320, y: 0, rotate: -15, opacity: 0 };
+      case 'Watchlist':
+        return { scale: 0.94, x: 0, y: -320, rotate: 0, opacity: 0 };
+      case 'Not Interested':
+        return { scale: 0.94, x: 0, y: 320, rotate: 0, opacity: 0 };
+    }
+  })();
+
   return (
     <motion.div
       key={movie.id}
@@ -596,13 +876,15 @@ function Card({
         pointerEvents: canInteract ? 'auto' : 'none',
         transformOrigin: "center center"
       }}
-      initial={{
-        scale: targetScale,
-        x: targetX,
-        y: targetY,
-        rotate: targetRotate,
-        opacity: targetOpacity
-      }}
+      initial={
+        rewindInitial ?? {
+          scale: targetScale,
+          x: targetX,
+          y: targetY,
+          rotate: targetRotate,
+          opacity: targetOpacity
+        }
+      }
       animate={{
         scale: targetScale,
         x: targetX,
@@ -616,13 +898,21 @@ function Card({
         damping: 26,
         mass: 0.8
       }}
+      onAnimationComplete={() => {
+        if (rewindFromAction) {
+          onRewindComplete?.(movie.id);
+        }
+      }}
     >
       <motion.div
         drag={canInteract}
         dragConstraints={{ left: 0, right: 0, top: 0, bottom: 0 }}
         dragElastic={0.8}
         onDragStart={() => {
-          if (canInteract) isDragging.current = true;
+          if (canInteract) {
+            isDragging.current = true;
+            onSwipeStateChange?.(true);
+          }
         }}
         onDragEnd={handleDragEnd}
         onClick={() => {
