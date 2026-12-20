@@ -578,8 +578,22 @@ if (!process.env.VERCEL) {
       const { default: path } = await import("path");
       const distPath = path.join(process.cwd(), "dist");
       const { default: express } = await import("express");
-      app.use(express.static(distPath));
-      app.get("*", (_req, res) => {
+      app.use(express.static(distPath, {
+        setHeaders(res, filePath) {
+          const base = path.basename(filePath);
+          if (base === "sw.js" || base === "registerSW.js") {
+            res.setHeader("Cache-Control", "public, max-age=0, must-revalidate");
+          } else if (base === "manifest.webmanifest") {
+            res.setHeader("Content-Type", "application/manifest+json; charset=utf-8");
+            res.setHeader("Cache-Control", "public, max-age=0, must-revalidate");
+          }
+        },
+      }));
+      app.get("*", (req, res) => {
+        // Never let the SPA catch-all swallow API routes or missing PWA assets.
+        if (req.path.startsWith("/api/") || /^\/(sw\.js|registerSW\.js|manifest\.webmanifest|workbox-[^/]+\.js)$/.test(req.path)) {
+          return res.status(404).end();
+        }
         res.sendFile(path.join(distPath, "index.html"));
       });
     }

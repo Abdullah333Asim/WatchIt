@@ -226,7 +226,7 @@ export default function SwipeView({ onColorExtracted }: { onColorExtracted: (col
   }, [stackMovies.length, loading, isFetching]);
 
   if (loading || (stackMovies.length === 0 && isFetching)) return (
-    <div className="flex flex-col items-center justify-center h-[calc(100dvh-160px-env(safe-area-inset-bottom))] md:h-[calc(100dvh-168px)]">
+    <div className="flex flex-col items-center justify-center h-[calc(100dvh-160px-env(safe-area-inset-top)-env(safe-area-inset-bottom))] md:h-[calc(100dvh-168px)]">
       <motion.div 
         animate={{ rotate: 360 }}
         transition={{ repeat: Infinity, duration: 2, ease: "linear" }}
@@ -237,7 +237,7 @@ export default function SwipeView({ onColorExtracted }: { onColorExtracted: (col
   );
 
   if (stackMovies.length === 0) return (
-    <div className="flex flex-col items-center justify-center h-[calc(100dvh-160px-env(safe-area-inset-bottom))] md:h-[calc(100dvh-168px)] px-6 text-center">
+    <div className="flex flex-col items-center justify-center h-[calc(100dvh-160px-env(safe-area-inset-top)-env(safe-area-inset-bottom))] md:h-[calc(100dvh-168px)] px-6 text-center">
       <h2 className="text-2xl font-display font-bold mb-2">That's a wrap!</h2>
       <p className="text-white/60 mb-5 max-w-xs">No movies currently in your queue. You can try loading more or head to the chat tab.</p>
       <button
@@ -259,7 +259,7 @@ export default function SwipeView({ onColorExtracted }: { onColorExtracted: (col
   );
 
   return (
-    <div className="relative max-w-md mx-auto px-6 pt-2 h-[calc(100dvh-160px-env(safe-area-inset-bottom))] md:h-[calc(100dvh-168px)] flex flex-col justify-between overflow-visible">
+    <div className="relative max-w-md mx-auto px-6 pt-2 h-[calc(100dvh-160px-env(safe-area-inset-top)-env(safe-area-inset-bottom))] md:h-[calc(100dvh-168px)] flex flex-col justify-between overflow-visible">
       <h1 className="sr-only">Swipe & Discover AI Movie Recommendations</h1>
 
       {/* Keyboard Shortcuts Guide (Desktop Only) */}

@@ -6,17 +6,17 @@ using System.Drawing.Drawing2D;
 using System.Drawing.Text;
 
 public class IconGen {
-    public static void CreateExactIcon(int size, string path) {
+    // baseFontSize is expressed at a 512px reference canvas and scaled to the requested size.
+    public static void CreateIcon(int size, string path, float baseFontSize) {
         using (Bitmap bmp = new Bitmap(size, size))
         using (Graphics g = Graphics.FromImage(bmp)) {
-            // Fill 100% rectangle with solid black #000000
-            g.Clear(Color.Black);
+            // Solid dark #0a0a0a background (opaque, fills 100% so adaptive masks never reveal transparency)
+            g.Clear(Color.FromArgb(255, 10, 10, 10));
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
 
-            // Reduced font size (82px on 512x512) for comfortable margin & safe-zone fitting
             float scale = size / 512.0f;
-            float fontSizeInPixels = 82.0f * scale;
+            float fontSizeInPixels = baseFontSize * scale;
 
             FontFamily family;
             try {
@@ -25,12 +25,10 @@ public class IconGen {
                 family = new FontFamily("Arial");
             }
 
-            using (Font font = new Font(family, fontSizeInPixels, FontStyle.Bold, GraphicsUnit.Pixel))
             using (StringFormat sf = new StringFormat()) {
                 sf.Alignment = StringAlignment.Center;
                 sf.LineAlignment = StringAlignment.Center;
 
-                // Center string cleanly in bounding box
                 RectangleF rect = new RectangleF(0, 0, size, size);
 
                 using (GraphicsPath pathText = new GraphicsPath()) {
@@ -51,8 +49,16 @@ public class IconGen {
 
 Add-Type -TypeDefinition $code -ReferencedAssemblies System.Drawing
 
-[IconGen]::CreateExactIcon(192, "c:\Users\HP\Desktop\WatchIt\public\icon-192.png")
-[IconGen]::CreateExactIcon(512, "c:\Users\HP\Desktop\WatchIt\public\icon-512.png")
-[IconGen]::CreateExactIcon(512, "c:\Users\HP\Desktop\WatchIt\public\apple-touch-icon.png")
+$publicDir = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\public"))
 
-Write-Host "PWA icons with safe-zone margins generated successfully!"
+# Standard "any" icons
+[IconGen]::CreateIcon(192, (Join-Path $publicDir "pwa-192x192.png"), 86.0)
+[IconGen]::CreateIcon(512, (Join-Path $publicDir "pwa-512x512.png"), 86.0)
+
+# Maskable icon: wordmark kept inside the central safe zone (Android adaptive masks crop to ~80% circle)
+[IconGen]::CreateIcon(512, (Join-Path $publicDir "pwa-maskable-512x512.png"), 62.0)
+
+# iOS home screen icon (exact 180x180, opaque)
+[IconGen]::CreateIcon(180, (Join-Path $publicDir "apple-touch-icon.png"), 84.0)
+
+Write-Host "PWA icons generated successfully in $publicDir"

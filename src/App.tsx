@@ -214,11 +214,11 @@ export default function App() {
         }}
       />
 
-      <header id="main-header" className={`${activeTab === 'profile' ? 'absolute' : 'fixed'} top-0 w-full bg-transparent flex justify-center items-center px-6 h-16 z-50 pointer-events-none transition-opacity duration-300 ${isChatSidebarOpen ? 'opacity-0' : 'opacity-100'}`}>
+      <header id="main-header" className={`${activeTab === 'profile' ? 'absolute' : 'fixed'} top-[env(safe-area-inset-top)] w-full bg-transparent flex justify-center items-center px-6 h-16 z-50 pointer-events-none transition-opacity duration-300 ${isChatSidebarOpen ? 'opacity-0' : 'opacity-100'}`}>
         <LogoAnimation trigger={logoAnimTrigger} />
       </header>
 
-      <main className="pt-16 pb-[calc(6rem+env(safe-area-inset-bottom))] md:pb-0 md:pt-16 min-h-[100dvh] relative">
+      <main className="pt-[calc(4rem+env(safe-area-inset-top))] pb-[calc(6rem+env(safe-area-inset-bottom))] md:pb-0 md:pt-16 min-h-[100dvh] relative">
         <AnimatePresence mode="wait">
           <motion.div
             key={activeTab}
@@ -234,7 +234,7 @@ export default function App() {
       </main>
 
       {/* Floating Hovering Capsule Island Navigation (Both Mobile & Desktop) */}
-      <div className="fixed bottom-[max(1rem,env(safe-area-inset-bottom))] md:bottom-6 left-1/2 -translate-x-1/2 z-50 w-[92vw] max-w-[390px] md:w-[440px] md:max-w-none">
+      <div className="fixed bottom-[calc(1rem+env(safe-area-inset-bottom))] md:bottom-6 left-1/2 -translate-x-1/2 z-50 w-[92vw] max-w-[390px] md:w-[440px] md:max-w-none">
         <nav
           id="bottom-nav"
           aria-label="Primary"

@@ -7,13 +7,37 @@
       "maxDuration": 30
     }
   },
+  "headers": [
+    {
+      "source": "/(sw|registerSW)\\.js",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "public, max-age=0, must-revalidate"
+        }
+      ]
+    },
+    {
+      "source": "/manifest\\.webmanifest",
+      "headers": [
+        {
+          "key": "Content-Type",
+          "value": "application/manifest+json; charset=utf-8"
+        },
+        {
+          "key": "Cache-Control",
+          "value": "public, max-age=0, must-revalidate"
+        }
+      ]
+    }
+  ],
   "rewrites": [
     {
       "source": "/api/(.*)",
       "destination": "/api/index.js"
     },
     {
-      "source": "/(.*)",
+      "source": "/((?!api/|manifest\\.webmanifest$|sw\\.js$|registerSW\\.js$|workbox-[^/]+\\.js$|.*\\.(?:js|css|png|jpg|jpeg|svg|ico|webp|woff2?|json|webmanifest|xml|txt)$).*)",
       "destination": "/index.html"
     }
   ]
