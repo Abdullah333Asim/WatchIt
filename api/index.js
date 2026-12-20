@@ -559,35 +559,39 @@ async function fetchMovieCredits(id) {
   }
   let dbDuration;
   let dbSynopsis;
+  let dbImdbId = null;
   try {
-    const movieRow = (await db.execute(import_drizzle_orm2.sql`SELECT duration, synopsis FROM movies WHERE id = ${id}`)).rows?.[0];
+    const movieRow = (await db.execute(import_drizzle_orm2.sql`SELECT duration, synopsis, imdb_id FROM movies WHERE id = ${id}`)).rows?.[0];
     if (movieRow) {
       if (movieRow.duration) dbDuration = movieRow.duration;
       if (movieRow.synopsis && movieRow.synopsis !== "No synopsis available.") dbSynopsis = movieRow.synopsis;
+      if (movieRow.imdb_id) dbImdbId = movieRow.imdb_id;
     }
   } catch (_) {
   }
   if (!TMDB_API_KEY) {
-    return { cast: [], duration: dbDuration, synopsis: dbSynopsis };
+    return { cast: [], duration: dbDuration, synopsis: dbSynopsis, imdb_id: dbImdbId };
   }
   try {
     const res = await fetch(`${TMDB_BASE_URL}/movie/${encodeURIComponent(id)}?api_key=${TMDB_API_KEY}&language=en-US&append_to_response=credits`);
     if (!res.ok) {
-      return { cast: [], duration: dbDuration, synopsis: dbSynopsis };
+      return { cast: [], duration: dbDuration, synopsis: dbSynopsis, imdb_id: dbImdbId };
     }
     const data = await res.json();
     const cast = (data.credits?.cast || []).slice(0, 5).map((c) => c.name).filter(Boolean);
     const duration = data.runtime ? `${data.runtime}m` : dbDuration;
     const synopsis = data.overview || dbSynopsis;
-    const result = { cast, duration, synopsis };
+    const imdb_id = data.imdb_id || dbImdbId || null;
+    const result = { cast, duration, synopsis, imdb_id };
     creditsCache.set(id, result);
-    if (duration || synopsis) {
+    if (duration || synopsis || imdb_id) {
       try {
         await db.execute(import_drizzle_orm2.sql`
           UPDATE movies 
           SET 
             duration = COALESCE(NULLIF(duration, ''), ${duration || null}),
-            synopsis = CASE WHEN synopsis = 'No synopsis available.' OR synopsis IS NULL THEN ${synopsis || "No synopsis available."} ELSE synopsis END
+            synopsis = CASE WHEN synopsis = 'No synopsis available.' OR synopsis IS NULL THEN ${synopsis || "No synopsis available."} ELSE synopsis END,
+            imdb_id = COALESCE(NULLIF(imdb_id, ''), ${imdb_id})
           WHERE id = ${id}
         `);
       } catch (_) {
@@ -596,7 +600,7 @@ async function fetchMovieCredits(id) {
     return result;
   } catch (e) {
     console.error("Failed to fetch credits from TMDB", e);
-    return { cast: [], duration: dbDuration, synopsis: dbSynopsis };
+    return { cast: [], duration: dbDuration, synopsis: dbSynopsis, imdb_id: dbImdbId };
   }
 }
 var providersRawCache = /* @__PURE__ */ new Map();
@@ -700,45 +704,9 @@ async function discoverFilteredMovies(page, filters, excludedIds) {
     sort_by: "popularity.desc",
     "vote_count.gte": "100"
   });
-  let vibeGenres = null;
-  let withoutGenres = [];
-  switch (filters.vibe) {
-    case "mind-bending":
-      vibeGenres = "878|9648|53";
-      params.set("vote_average.gte", "7.0");
-      params.set("vote_count.gte", "300");
-      break;
-    case "cozy":
-      vibeGenres = "35|10751|16|10749";
-      withoutGenres = [27, 53];
-      params.set("vote_average.gte", "6.8");
-      break;
-    case "hidden-gems":
-      params.set("vote_average.gte", "7.3");
-      params.set("vote_count.gte", "60");
-      params.set("vote_count.lte", "1200");
-      params.set("sort_by", "vote_average.desc");
-      break;
-    case "adrenaline":
-      vibeGenres = "28|12|80";
-      params.set("vote_average.gte", "6.5");
-      params.set("vote_count.gte", "250");
-      break;
-    case "acclaimed":
-      params.set("vote_average.gte", "7.8");
-      params.set("vote_count.gte", "1000");
-      params.set("sort_by", "vote_average.desc");
-      break;
-  }
   const explicitGenres = (filters.genres || []).filter((id) => Number.isInteger(id) && id > 0);
   if (explicitGenres.length > 0) {
     params.set("with_genres", explicitGenres.join("|"));
-    withoutGenres = withoutGenres.filter((id) => !explicitGenres.includes(id));
-  } else if (vibeGenres) {
-    params.set("with_genres", vibeGenres);
-  }
-  if (withoutGenres.length > 0) {
-    params.set("without_genres", withoutGenres.join(","));
   }
   switch (filters.decade) {
     case "2020s":
@@ -757,13 +725,29 @@ async function discoverFilteredMovies(page, filters, excludedIds) {
       params.set("primary_release_date.gte", "1990-01-01");
       params.set("primary_release_date.lte", "1999-12-31");
       break;
-    case "classic":
+    case "1980s":
+      params.set("primary_release_date.gte", "1980-01-01");
       params.set("primary_release_date.lte", "1989-12-31");
       break;
+    case "1970s":
+      params.set("primary_release_date.gte", "1970-01-01");
+      params.set("primary_release_date.lte", "1979-12-31");
+      break;
+    case "classic":
+      params.set("primary_release_date.lte", "1969-12-31");
+      break;
+  }
+  if (typeof filters.minRuntime === "number" && filters.minRuntime >= 40) {
+    params.set("with_runtime.gte", String(Math.floor(filters.minRuntime)));
   }
   if (typeof filters.maxRuntime === "number" && filters.maxRuntime >= 40) {
     params.set("with_runtime.lte", String(Math.floor(filters.maxRuntime)));
-    params.set("with_runtime.gte", "40");
+    if (typeof filters.minRuntime !== "number") {
+      params.set("with_runtime.gte", "40");
+    }
+  }
+  if (typeof filters.minRating === "number" && Number.isFinite(filters.minRating) && filters.minRating > 0 && filters.minRating <= 10) {
+    params.set("vote_average.gte", String(filters.minRating));
   }
   const unseenRaw = [];
   const seenInBatch = /* @__PURE__ */ new Set();
@@ -860,6 +844,154 @@ async function discoverFilteredMovies(page, filters, excludedIds) {
     })
   );
   return enriched;
+}
+async function searchTMDBMovies(query) {
+  const cleanQuery = query.trim();
+  if (!TMDB_API_KEY || cleanQuery.length < 2) {
+    return [];
+  }
+  try {
+    const params = new URLSearchParams({
+      api_key: TMDB_API_KEY,
+      query: cleanQuery,
+      include_adult: "false",
+      language: "en-US",
+      page: "1"
+    });
+    const res = await fetch(`${TMDB_BASE_URL}/search/movie?${params.toString()}`);
+    if (!res.ok) {
+      console.error("TMDB search error", res.status, await res.text());
+      return [];
+    }
+    const data = await res.json();
+    const rawResults = Array.isArray(data?.results) ? data.results : [];
+    const validEntries = rawResults.filter(
+      (m) => m && m.id && typeof m.title === "string" && m.title.trim().length > 0
+    );
+    const withPoster = validEntries.filter((m) => Boolean(m.poster_path));
+    const selected = (withPoster.length > 0 ? withPoster : validEntries).slice(0, 10);
+    return selected.map((m) => {
+      const year = m.release_date ? parseInt(String(m.release_date).split("-")[0], 10) || 0 : 0;
+      const genresList = (m.genre_ids || []).map((gid) => GENRES[gid]).filter(Boolean);
+      const posterUrl = m.poster_path ? `https://image.tmdb.org/t/p/w500${m.poster_path}` : null;
+      const overview = typeof m.overview === "string" && m.overview.trim().length > 0 ? m.overview.trim() : "No synopsis available.";
+      const rating = m.vote_average ? parseFloat(Number(m.vote_average).toFixed(1)) : 0;
+      return {
+        id: String(m.id),
+        title: m.title.trim(),
+        year,
+        genre: genresList.join(", ") || "Unknown",
+        genres: genresList,
+        duration: "",
+        synopsis: overview,
+        overview,
+        poster_url: posterUrl,
+        poster: posterUrl,
+        rating,
+        imdb_id: null,
+        trailer_key: null
+      };
+    });
+  } catch (e) {
+    console.error("Failed to search TMDB movies", e);
+    return [];
+  }
+}
+async function ensureMovieInDb(movieId, fallback) {
+  const idStr = String(movieId).trim();
+  if (!idStr) return false;
+  try {
+    const existing = (await db.execute(import_drizzle_orm2.sql`SELECT id FROM movies WHERE id = ${idStr}`)).rows?.[0];
+    if (existing) {
+      return true;
+    }
+  } catch (e) {
+    console.error("Error checking movie existence:", e);
+  }
+  let title = typeof fallback?.title === "string" && fallback.title.trim() ? fallback.title.trim() : "";
+  let year = typeof fallback?.year === "number" && Number.isFinite(fallback.year) ? Math.trunc(fallback.year) : 0;
+  let genre = typeof fallback?.genre === "string" && fallback.genre.trim() || (Array.isArray(fallback?.genres) && fallback.genres.length > 0 ? fallback.genres.join(", ") : "") || "";
+  let duration = typeof fallback?.duration === "string" && fallback.duration.trim() ? fallback.duration.trim() : "";
+  let synopsis = typeof fallback?.synopsis === "string" && fallback.synopsis.trim() || typeof fallback?.overview === "string" && fallback.overview.trim() || "";
+  let posterUrl = fallback?.poster_url ?? fallback?.poster ?? null;
+  let rating = typeof fallback?.rating === "number" && Number.isFinite(fallback.rating) ? fallback.rating : 0;
+  let imdbId = fallback?.imdb_id ?? null;
+  let trailerKey = fallback?.trailer_key ?? null;
+  if (TMDB_API_KEY) {
+    try {
+      const detailRes = await fetch(
+        `${TMDB_BASE_URL}/movie/${encodeURIComponent(idStr)}?api_key=${TMDB_API_KEY}&language=en-US&append_to_response=videos`
+      );
+      if (detailRes.ok) {
+        const d = await detailRes.json();
+        if (d?.title) title = String(d.title).trim();
+        if (d?.release_date) {
+          const parsedYear = parseInt(String(d.release_date).split("-")[0], 10);
+          if (Number.isFinite(parsedYear)) year = parsedYear;
+        }
+        if (Array.isArray(d?.genres) && d.genres.length > 0) {
+          genre = d.genres.map((g) => g?.name).filter(Boolean).join(", ");
+        }
+        if (typeof d?.runtime === "number" && d.runtime > 0) {
+          duration = `${d.runtime}m`;
+        }
+        if (typeof d?.overview === "string" && d.overview.trim()) {
+          synopsis = d.overview.trim();
+        }
+        if (d?.poster_path) {
+          posterUrl = `https://image.tmdb.org/t/p/w500${d.poster_path}`;
+        }
+        if (typeof d?.vote_average === "number") {
+          rating = parseFloat(d.vote_average.toFixed(1));
+        }
+        if (d?.imdb_id) {
+          imdbId = String(d.imdb_id);
+        }
+        if (Array.isArray(d?.videos?.results)) {
+          const trailer = d.videos.results.find((v) => v.site === "YouTube" && v.type === "Trailer" && v.official) || d.videos.results.find((v) => v.site === "YouTube" && v.type === "Trailer") || d.videos.results.find((v) => v.site === "YouTube" && (v.type === "Teaser" || v.type === "Clip"));
+          if (trailer?.key) {
+            trailerKey = String(trailer.key);
+          }
+        }
+      }
+    } catch (e) {
+      console.error("Failed to fetch movie details from TMDB for upsert:", e);
+    }
+  }
+  if (!title) {
+    return false;
+  }
+  try {
+    await db.insert(movies).values({
+      id: idStr,
+      title,
+      year,
+      genre: genre || "Unknown",
+      duration: duration || "120m",
+      synopsis: synopsis || "No synopsis available.",
+      posterUrl,
+      rating,
+      imdbId,
+      trailerKey
+    }).onConflictDoUpdate({
+      target: movies.id,
+      set: {
+        title,
+        year: year || import_drizzle_orm2.sql`movies.year`,
+        genre: genre || import_drizzle_orm2.sql`movies.genre`,
+        duration: duration || import_drizzle_orm2.sql`movies.duration`,
+        synopsis: synopsis || import_drizzle_orm2.sql`movies.synopsis`,
+        posterUrl: posterUrl || import_drizzle_orm2.sql`movies.poster_url`,
+        rating: rating || import_drizzle_orm2.sql`movies.rating`,
+        imdbId: imdbId || import_drizzle_orm2.sql`movies.imdb_id`,
+        trailerKey: trailerKey || import_drizzle_orm2.sql`movies.trailer_key`
+      }
+    });
+    return true;
+  } catch (e) {
+    console.error("Failed to upsert movie into DB:", e);
+    return false;
+  }
 }
 
 // app.ts
@@ -1042,10 +1174,20 @@ function createApp() {
   app2.get("/api/movies", requireAuth, async (req, res) => {
     const userId = req.user.uid;
     const page = parseInt(req.query.page) || 1;
-    const VALID_VIBES = /* @__PURE__ */ new Set(["mind-bending", "cozy", "hidden-gems", "adrenaline", "acclaimed"]);
-    const VALID_DECADES = /* @__PURE__ */ new Set(["2020s", "2010s", "2000s", "1990s", "classic"]);
-    const rawVibe = typeof req.query.vibe === "string" ? req.query.vibe.trim().toLowerCase() : "";
-    const vibe = VALID_VIBES.has(rawVibe) ? rawVibe : void 0;
+    const VALID_DECADES = /* @__PURE__ */ new Set([
+      "2020s",
+      "2010s",
+      "2000s",
+      "1990s",
+      "1980s",
+      "1970s",
+      "classic"
+    ]);
+    const DECADE_ALIASES = {
+      "90s": "1990s",
+      "80s": "1980s",
+      "70s": "1970s"
+    };
     const rawGenres = typeof req.query.genres === "string" ? req.query.genres.trim() : "";
     const genres = rawGenres ? Array.from(
       new Set(
@@ -1053,10 +1195,17 @@ function createApp() {
       )
     ) : [];
     const rawDecade = typeof req.query.decade === "string" ? req.query.decade.trim().toLowerCase() : "";
-    const decade = VALID_DECADES.has(rawDecade) ? rawDecade : void 0;
+    const normalizedDecade = DECADE_ALIASES[rawDecade] ?? rawDecade;
+    const decade = VALID_DECADES.has(normalizedDecade) ? normalizedDecade : void 0;
     const parsedMaxRuntime = typeof req.query.maxRuntime === "string" ? parseInt(req.query.maxRuntime, 10) : NaN;
     const maxRuntime = Number.isInteger(parsedMaxRuntime) && parsedMaxRuntime >= 40 && parsedMaxRuntime <= 400 ? parsedMaxRuntime : void 0;
-    const hasFilters = Boolean(vibe || genres.length > 0 || decade || maxRuntime !== void 0);
+    const parsedMinRuntime = typeof req.query.minRuntime === "string" ? parseInt(req.query.minRuntime, 10) : NaN;
+    const minRuntime = Number.isInteger(parsedMinRuntime) && parsedMinRuntime >= 40 && parsedMinRuntime <= 400 ? parsedMinRuntime : void 0;
+    const parsedMinRating = typeof req.query.minRating === "string" ? parseFloat(req.query.minRating) : NaN;
+    const minRating = Number.isFinite(parsedMinRating) && parsedMinRating > 0 && parsedMinRating <= 10 ? parsedMinRating : void 0;
+    const hasFilters = Boolean(
+      genres.length > 0 || decade || maxRuntime !== void 0 || minRuntime !== void 0 || minRating !== void 0
+    );
     try {
       if (hasFilters) {
         const excludedResult = await db.execute(import_drizzle_orm3.sql`
@@ -1070,10 +1219,11 @@ function createApp() {
         const excludedRows = excludedResult.rows || excludedResult;
         const excludedIds = new Set(excludedRows.map((r) => String(r.movie_id)));
         const filters = {
-          ...vibe ? { vibe } : {},
           ...genres.length > 0 ? { genres } : {},
           ...decade ? { decade } : {},
-          ...maxRuntime !== void 0 ? { maxRuntime } : {}
+          ...maxRuntime !== void 0 ? { maxRuntime } : {},
+          ...minRuntime !== void 0 ? { minRuntime } : {},
+          ...minRating !== void 0 ? { minRating } : {}
         };
         const discovered = await discoverFilteredMovies(page, filters, excludedIds);
         return res.json(discovered);
@@ -1132,15 +1282,73 @@ function createApp() {
       res.status(500).json({ error: "Internal server error" });
     }
   });
+  app2.get("/api/search", requireAuth, async (req, res) => {
+    const userId = req.user.uid;
+    const rawQuery = typeof req.query.q === "string" ? req.query.q.trim() : "";
+    if (rawQuery.length < 2) {
+      return res.json({ results: [] });
+    }
+    try {
+      const tmdbResults = await searchTMDBMovies(rawQuery);
+      if (tmdbResults.length === 0) {
+        return res.json({ results: [] });
+      }
+      const movieIds = tmdbResults.map((m) => m.id);
+      const [userSwipes, storedMovies] = await Promise.all([
+        db.select({ movieId: swipes.movieId, action: swipes.action }).from(swipes).where((0, import_drizzle_orm3.and)((0, import_drizzle_orm3.eq)(swipes.userId, userId), (0, import_drizzle_orm3.inArray)(swipes.movieId, movieIds))),
+        db.select({
+          id: movies.id,
+          duration: movies.duration,
+          imdbId: movies.imdbId,
+          trailerKey: movies.trailerKey
+        }).from(movies).where((0, import_drizzle_orm3.inArray)(movies.id, movieIds))
+      ]);
+      const actionByMovieId = /* @__PURE__ */ new Map();
+      for (const row of userSwipes) {
+        if (row.action === "Watched") {
+          actionByMovieId.set(row.movieId, "Watched");
+        } else if (row.action === "Watchlist") {
+          actionByMovieId.set(row.movieId, "Watchlist");
+        } else if (row.action === "Pass" || row.action === "Not Watched") {
+          actionByMovieId.set(row.movieId, "Pass");
+        } else {
+          actionByMovieId.set(row.movieId, null);
+        }
+      }
+      const storedById = new Map(storedMovies.map((m) => [m.id, m]));
+      const results = tmdbResults.map((movie) => {
+        const stored = storedById.get(movie.id);
+        return {
+          ...movie,
+          duration: stored?.duration || movie.duration,
+          imdb_id: stored?.imdbId || movie.imdb_id,
+          trailer_key: stored?.trailerKey || movie.trailer_key,
+          userAction: actionByMovieId.get(movie.id) ?? null
+        };
+      });
+      return res.json({ results });
+    } catch (error) {
+      console.error("Search movies error", error);
+      return res.status(500).json({ error: "Internal server error" });
+    }
+  });
   app2.post("/api/swipe", requireAuth, async (req, res) => {
-    let { movieId, action } = req.body;
+    let { movieId, action, movie } = req.body;
     if (action === "Not Watched") action = "Pass";
     const userId = req.user.uid;
     if (!movieId || !action) {
       return res.status(400).json({ error: "movieId and action are required" });
     }
+    const normalizedMovieId = String(movieId).trim();
+    if (!normalizedMovieId) {
+      return res.status(400).json({ error: "movieId and action are required" });
+    }
     try {
-      await db.insert(swipes).values({ userId, movieId, action, timestamp: /* @__PURE__ */ new Date() }).onConflictDoUpdate({
+      const movieReady = await ensureMovieInDb(normalizedMovieId, movie);
+      if (!movieReady) {
+        return res.status(404).json({ error: "Movie metadata not found" });
+      }
+      await db.insert(swipes).values({ userId, movieId: normalizedMovieId, action, timestamp: /* @__PURE__ */ new Date() }).onConflictDoUpdate({
         target: [swipes.userId, swipes.movieId],
         set: { action, timestamp: /* @__PURE__ */ new Date() }
       });
@@ -1148,10 +1356,10 @@ function createApp() {
     } catch (insertError) {
       console.error("Swipe Save Failed (Insert/Upsert):", insertError);
       try {
-        await db.update(swipes).set({ action, timestamp: /* @__PURE__ */ new Date() }).where((0, import_drizzle_orm3.and)((0, import_drizzle_orm3.eq)(swipes.userId, userId), (0, import_drizzle_orm3.eq)(swipes.movieId, movieId)));
+        await db.update(swipes).set({ action, timestamp: /* @__PURE__ */ new Date() }).where((0, import_drizzle_orm3.and)((0, import_drizzle_orm3.eq)(swipes.userId, userId), (0, import_drizzle_orm3.eq)(swipes.movieId, normalizedMovieId)));
         await db.execute(import_drizzle_orm3.sql`
           INSERT INTO swipes (user_id, movie_id, action, timestamp)
-          VALUES (${userId}, ${movieId}, ${action}, NOW())
+          VALUES (${userId}, ${normalizedMovieId}, ${action}, NOW())
           ON CONFLICT (user_id, movie_id) DO UPDATE
           SET action = ${action}, timestamp = NOW()
         `);

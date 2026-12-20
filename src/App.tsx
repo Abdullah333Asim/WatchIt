@@ -1,5 +1,5 @@
-import { motion, AnimatePresence, useReducedMotion } from "motion/react";
-import { MessageSquare, User } from "lucide-react";
+import { motion, AnimatePresence, LayoutGroup, useReducedMotion } from "motion/react";
+import { MessageSquare, User, Search } from "lucide-react";
 import { useState, useEffect, ReactNode } from "react";
 import { loginWithGoogle, auth, loginGuest, registerGuest } from "./lib/firebase.ts";
 import { onAuthStateChanged } from "firebase/auth";
@@ -7,6 +7,7 @@ import SwipeView from "./components/SwipeView";
 import ChatView from "./components/ChatView";
 import ProfileView from "./components/ProfileView";
 import MovieListView from "./components/MovieListView";
+import QuickSearchModal from "./components/QuickSearchModal";
 import SplashAnimation from "./components/SplashAnimation";
 import LogoAnimation from "./components/LogoAnimation";
 import { usePageMeta } from "./hooks/usePageMeta";
@@ -54,6 +55,23 @@ export default function App() {
     return state?.movieListType || 'Watched';
   });
   const [isChatSidebarOpen, setIsChatSidebarOpen] = useState(false);
+  const [isQuickSearchOpen, setIsQuickSearchOpen] = useState(false);
+  const isMac =
+    typeof navigator !== "undefined" &&
+    /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
+
+  // Global Quick Search shortcut: Ctrl+K / Cmd+K
+  useEffect(() => {
+    if (!isAuthenticated || isAuthLoading) return;
+    const handleGlobalKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setIsQuickSearchOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener("keydown", handleGlobalKeyDown);
+    return () => window.removeEventListener("keydown", handleGlobalKeyDown);
+  }, [isAuthenticated, isAuthLoading]);
 
   // Sync browser history state for tabs & back/forward navigation
   useEffect(() => {
@@ -166,7 +184,7 @@ export default function App() {
     if (!isAuthenticated) return <LoginView />;
     switch (activeTab) {
       case "chat": return <ChatView onSidebarToggle={setIsChatSidebarOpen} />;
-      case "swipe": return <SwipeView onColorExtracted={setAccentColor} />;
+      case "swipe": return <SwipeView onColorExtracted={setAccentColor} isSearchOpen={isQuickSearchOpen} />;
       case "profile": return (
         <ProfileView 
           isActive={activeTab === 'profile'}
@@ -216,6 +234,22 @@ export default function App() {
 
       <header id="main-header" className={`${activeTab === 'profile' ? 'absolute' : 'fixed'} top-[env(safe-area-inset-top)] w-full bg-transparent flex justify-center items-center px-6 h-16 z-50 pointer-events-none transition-opacity duration-300 ${isChatSidebarOpen ? 'opacity-0' : 'opacity-100'}`}>
         <LogoAnimation trigger={logoAnimTrigger} />
+        <button
+          type="button"
+          onClick={() => setIsQuickSearchOpen(true)}
+          aria-label="Quick search movies"
+          aria-keyshortcuts="Control+K Meta+K"
+          title={isMac ? "Search movies (⌘K)" : "Search movies (Ctrl+K)"}
+          className={`absolute right-4 sm:right-6 top-1/2 -translate-y-1/2 ${
+            isChatSidebarOpen ? "pointer-events-none" : "pointer-events-auto"
+          } h-9 w-9 sm:w-auto sm:h-9 sm:px-3 rounded-full bg-white/[0.05] hover:bg-white/10 border border-white/10 backdrop-blur-md text-white/75 hover:text-white flex items-center justify-center sm:gap-2 transition-all cursor-pointer active:scale-95 focus-visible:outline-2 focus-visible:outline-white/70 focus-visible:outline-offset-2`}
+        >
+          <Search className="w-4 h-4 sm:w-3.5 sm:h-3.5 text-white/70 shrink-0" aria-hidden="true" />
+          <span className="hidden sm:inline text-xs font-medium text-white/70">Search</span>
+          <kbd className="hidden sm:inline-flex items-center text-[10px] font-mono text-white/40 ml-0.5">
+            {isMac ? "⌘K" : "Ctrl K"}
+          </kbd>
+        </button>
       </header>
 
       <main className="pt-[calc(4rem+env(safe-area-inset-top))] pb-[calc(6rem+env(safe-area-inset-bottom))] md:pb-0 md:pt-16 min-h-[100dvh] relative">
@@ -235,37 +269,43 @@ export default function App() {
 
       {/* Floating Hovering Capsule Island Navigation (Both Mobile & Desktop) */}
       <div className="fixed bottom-[calc(1rem+env(safe-area-inset-bottom))] md:bottom-6 left-1/2 -translate-x-1/2 z-50 w-[92vw] max-w-[390px] md:w-[440px] md:max-w-none">
-        <nav
-          id="bottom-nav"
-          aria-label="Primary"
-          className="flex items-center gap-1.5 p-1.5 w-full bg-[#161616]/90 backdrop-blur-xl border border-white/10 shadow-2xl rounded-full"
-        >
-          <NavItem 
-            active={activeTab === 'chat'} 
-            onClick={() => {
-              if (activeTab === 'chat' && window.history.state?.chatThread) {
-                window.history.back();
-              } else {
-                navigateToTab('chat');
-              }
-            }} 
-            icon={<MessageSquare className="w-4 h-4 sm:w-[18px] sm:h-[18px] shrink-0" aria-hidden="true" />} 
-            label="Chat"
-          />
-          <NavItem 
-            active={activeTab === 'swipe'} 
-            onClick={() => navigateToTab('swipe')} 
-            icon={<CardsIcon className="w-4 h-4 sm:w-[18px] sm:h-[18px] shrink-0" />} 
-            label="Swipe"
-          />
-          <NavItem 
-            active={activeTab === 'profile' || activeTab === 'movies'} 
-            onClick={() => navigateToTab('profile')} 
-            icon={<User className="w-4 h-4 sm:w-[18px] sm:h-[18px] shrink-0" aria-hidden="true" />} 
-            label="Profile"
-          />
-        </nav>
+        <LayoutGroup id="bottom-nav-group">
+          <nav
+            id="bottom-nav"
+            aria-label="Primary"
+            className="flex items-center gap-1.5 p-1.5 w-full bg-[#161616]/90 backdrop-blur-xl border border-white/10 shadow-2xl rounded-full"
+          >
+            <NavItem 
+              active={activeTab === 'chat'} 
+              onClick={() => {
+                if (activeTab === 'chat' && window.history.state?.chatThread) {
+                  window.history.back();
+                } else {
+                  navigateToTab('chat');
+                }
+              }} 
+              icon={<MessageSquare className="w-4 h-4 sm:w-[18px] sm:h-[18px] shrink-0" aria-hidden="true" />} 
+              label="Chat"
+            />
+            <NavItem 
+              active={activeTab === 'swipe'} 
+              onClick={() => navigateToTab('swipe')} 
+              icon={<CardsIcon className="w-4 h-4 sm:w-[18px] sm:h-[18px] shrink-0" />} 
+              label="Swipe"
+            />
+            <NavItem 
+              active={activeTab === 'profile' || activeTab === 'movies'} 
+              onClick={() => navigateToTab('profile')} 
+              icon={<User className="w-4 h-4 sm:w-[18px] sm:h-[18px] shrink-0" aria-hidden="true" />} 
+              label="Profile"
+            />
+          </nav>
+        </LayoutGroup>
       </div>
+      <QuickSearchModal
+        isOpen={isQuickSearchOpen}
+        onClose={() => setIsQuickSearchOpen(false)}
+      />
     </div>
     </>
   );
@@ -286,16 +326,23 @@ function NavItem({ active, onClick, icon, label }: { active: boolean, onClick: (
       animate={{ flexGrow: active ? 10 : 6 }}
       transition={springTransition}
       style={{ flexBasis: 0, flexShrink: 1 }}
-      className={`relative flex items-center justify-center min-w-0 h-11 sm:h-12 rounded-full overflow-hidden border transition-colors duration-200 cursor-pointer focus-visible:outline-2 focus-visible:outline-white/70 focus-visible:outline-offset-2 ${
+      className={`relative flex items-center justify-center min-w-0 h-11 sm:h-12 rounded-full bg-transparent border border-transparent transition-colors duration-200 cursor-pointer focus-visible:outline-2 focus-visible:outline-white/70 focus-visible:outline-offset-2 ${
         active
-          ? 'bg-white/15 border-white/15 text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.12)]'
-          : 'bg-white/[0.03] border-transparent text-white/45 hover:text-white/75 hover:bg-white/[0.06]'
+          ? 'text-white'
+          : 'text-white/45 hover:text-white/75'
       }`}
     >
+      {active && (
+        <motion.div
+          layoutId="activeNavPill"
+          transition={springTransition}
+          className="absolute inset-0 rounded-full bg-white/15 border border-white/15 shadow-[inset_0_1px_0_rgba(255,255,255,0.12)]"
+        />
+      )}
       <motion.span
         initial={false}
         animate={{
-          scale: active ? 1 : 0.88,
+          scale: active ? 1 : 0.9,
           opacity: active ? 1 : 0.9,
         }}
         transition={springTransition}

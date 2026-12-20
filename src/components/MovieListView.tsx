@@ -180,16 +180,24 @@ export default function MovieListView({ listType, onBack }: { listType: 'Watched
   const [searchQuery, setSearchQuery] = useState('');
 
   useEffect(() => {
-    fetchWithUser(`/api/profile?t=${Date.now()}`)
-      .then(res => res.json())
-      .then(data => {
-        setMovies(data.history.filter((m: any) => matchesListType(m.action, listType)) as Movie[]);
-        setLoading(false);
-      })
-      .catch(err => {
-        console.error("MovieListView fetch error:", err);
-        setLoading(false);
-      });
+    const fetchList = () => {
+      fetchWithUser(`/api/profile?t=${Date.now()}`)
+        .then(res => res.json())
+        .then(data => {
+          setMovies(data.history.filter((m: any) => matchesListType(m.action, listType)) as Movie[]);
+          setLoading(false);
+        })
+        .catch(err => {
+          console.error("MovieListView fetch error:", err);
+          setLoading(false);
+        });
+    };
+
+    fetchList();
+    window.addEventListener('watchit:swipes-updated', fetchList);
+    return () => {
+      window.removeEventListener('watchit:swipes-updated', fetchList);
+    };
   }, [listType]);
 
   const handleRemove = async (movieId: string) => {

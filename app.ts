@@ -2,11 +2,22 @@ import 'dotenv/config';
 import express from "express";
 import { db } from "./src/db/index";
 import { users, movies, swipes, conversations, messages } from "./src/db/schema";
-import { eq, and, sql, desc } from "drizzle-orm";
+import { eq, and, sql, desc, inArray } from "drizzle-orm";
 import { getRecommendations } from "./server/gemini";
 import { randomUUID } from "crypto";
 import { requireAuth, AuthRequest } from "./server/middleware";
-import { loadPopularMovies, searchMovieAndSave, fetchMovieTrailer, fetchMovieCredits, fetchMovieWatchProviders, discoverFilteredMovies, DiscoverVibe, DiscoverDecade, MovieDiscoverFilters } from "./server/tmdb";
+import {
+  loadPopularMovies,
+  searchMovieAndSave,
+  fetchMovieTrailer,
+  fetchMovieCredits,
+  fetchMovieWatchProviders,
+  discoverFilteredMovies,
+  searchTMDBMovies,
+  ensureMovieInDb,
+  DiscoverDecade,
+  MovieDiscoverFilters,
+} from "./server/tmdb";
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
 
@@ -220,11 +231,20 @@ export function createApp() {
     const userId = (req as AuthRequest).user!.uid;
     const page = parseInt(req.query.page as string) || 1;
 
-    const VALID_VIBES = new Set<DiscoverVibe>(['mind-bending', 'cozy', 'hidden-gems', 'adrenaline', 'acclaimed']);
-    const VALID_DECADES = new Set<DiscoverDecade>(['2020s', '2010s', '2000s', '1990s', 'classic']);
-
-    const rawVibe = typeof req.query.vibe === 'string' ? req.query.vibe.trim().toLowerCase() : '';
-    const vibe = VALID_VIBES.has(rawVibe as DiscoverVibe) ? (rawVibe as DiscoverVibe) : undefined;
+    const VALID_DECADES = new Set<DiscoverDecade>([
+      '2020s',
+      '2010s',
+      '2000s',
+      '1990s',
+      '1980s',
+      '1970s',
+      'classic',
+    ]);
+    const DECADE_ALIASES: Record<string, DiscoverDecade> = {
+      '90s': '1990s',
+      '80s': '1980s',
+      '70s': '1970s',
+    };
 
     const rawGenres = typeof req.query.genres === 'string' ? req.query.genres.trim() : '';
     const genres = rawGenres
@@ -239,14 +259,33 @@ export function createApp() {
       : [];
 
     const rawDecade = typeof req.query.decade === 'string' ? req.query.decade.trim().toLowerCase() : '';
-    const decade = VALID_DECADES.has(rawDecade as DiscoverDecade) ? (rawDecade as DiscoverDecade) : undefined;
+    const normalizedDecade = DECADE_ALIASES[rawDecade] ?? rawDecade;
+    const decade = VALID_DECADES.has(normalizedDecade as DiscoverDecade)
+      ? (normalizedDecade as DiscoverDecade)
+      : undefined;
 
     const parsedMaxRuntime = typeof req.query.maxRuntime === 'string' ? parseInt(req.query.maxRuntime, 10) : NaN;
     const maxRuntime = Number.isInteger(parsedMaxRuntime) && parsedMaxRuntime >= 40 && parsedMaxRuntime <= 400
       ? parsedMaxRuntime
       : undefined;
 
-    const hasFilters = Boolean(vibe || genres.length > 0 || decade || maxRuntime !== undefined);
+    const parsedMinRuntime = typeof req.query.minRuntime === 'string' ? parseInt(req.query.minRuntime, 10) : NaN;
+    const minRuntime = Number.isInteger(parsedMinRuntime) && parsedMinRuntime >= 40 && parsedMinRuntime <= 400
+      ? parsedMinRuntime
+      : undefined;
+
+    const parsedMinRating = typeof req.query.minRating === 'string' ? parseFloat(req.query.minRating) : NaN;
+    const minRating = Number.isFinite(parsedMinRating) && parsedMinRating > 0 && parsedMinRating <= 10
+      ? parsedMinRating
+      : undefined;
+
+    const hasFilters = Boolean(
+      genres.length > 0 ||
+      decade ||
+      maxRuntime !== undefined ||
+      minRuntime !== undefined ||
+      minRating !== undefined
+    );
 
     try {
       if (hasFilters) {
@@ -262,10 +301,11 @@ export function createApp() {
         const excludedIds = new Set<string>(excludedRows.map((r) => String(r.movie_id)));
 
         const filters: MovieDiscoverFilters = {
-          ...(vibe ? { vibe } : {}),
           ...(genres.length > 0 ? { genres } : {}),
           ...(decade ? { decade } : {}),
           ...(maxRuntime !== undefined ? { maxRuntime } : {}),
+          ...(minRuntime !== undefined ? { minRuntime } : {}),
+          ...(minRating !== undefined ? { minRating } : {}),
         };
 
         const discovered = await discoverFilteredMovies(page, filters, excludedIds);
@@ -336,8 +376,72 @@ export function createApp() {
     }
   });
 
+  app.get("/api/search", requireAuth, async (req, res) => {
+    const userId = (req as AuthRequest).user!.uid;
+    const rawQuery = typeof req.query.q === "string" ? req.query.q.trim() : "";
+
+    if (rawQuery.length < 2) {
+      return res.json({ results: [] });
+    }
+
+    try {
+      const tmdbResults = await searchTMDBMovies(rawQuery);
+      if (tmdbResults.length === 0) {
+        return res.json({ results: [] });
+      }
+
+      const movieIds = tmdbResults.map((m) => m.id);
+      const [userSwipes, storedMovies] = await Promise.all([
+        db
+          .select({ movieId: swipes.movieId, action: swipes.action })
+          .from(swipes)
+          .where(and(eq(swipes.userId, userId), inArray(swipes.movieId, movieIds))),
+        db
+          .select({
+            id: movies.id,
+            duration: movies.duration,
+            imdbId: movies.imdbId,
+            trailerKey: movies.trailerKey,
+          })
+          .from(movies)
+          .where(inArray(movies.id, movieIds)),
+      ]);
+
+      const actionByMovieId = new Map<string, "Watched" | "Watchlist" | "Pass" | null>();
+      for (const row of userSwipes) {
+        if (row.action === "Watched") {
+          actionByMovieId.set(row.movieId, "Watched");
+        } else if (row.action === "Watchlist") {
+          actionByMovieId.set(row.movieId, "Watchlist");
+        } else if (row.action === "Pass" || row.action === "Not Watched") {
+          actionByMovieId.set(row.movieId, "Pass");
+        } else {
+          actionByMovieId.set(row.movieId, null);
+        }
+      }
+
+      const storedById = new Map(storedMovies.map((m) => [m.id, m]));
+
+      const results = tmdbResults.map((movie) => {
+        const stored = storedById.get(movie.id);
+        return {
+          ...movie,
+          duration: stored?.duration || movie.duration,
+          imdb_id: stored?.imdbId || movie.imdb_id,
+          trailer_key: stored?.trailerKey || movie.trailer_key,
+          userAction: actionByMovieId.get(movie.id) ?? null,
+        };
+      });
+
+      return res.json({ results });
+    } catch (error) {
+      console.error("Search movies error", error);
+      return res.status(500).json({ error: "Internal server error" });
+    }
+  });
+
   app.post("/api/swipe", requireAuth, async (req, res) => {
-    let { movieId, action } = req.body;
+    let { movieId, action, movie } = req.body;
     if (action === 'Not Watched') action = 'Pass';
     const userId = (req as AuthRequest).user!.uid;
     
@@ -345,9 +449,19 @@ export function createApp() {
       return res.status(400).json({ error: "movieId and action are required" });
     }
 
+    const normalizedMovieId = String(movieId).trim();
+    if (!normalizedMovieId) {
+      return res.status(400).json({ error: "movieId and action are required" });
+    }
+
     try {
+      const movieReady = await ensureMovieInDb(normalizedMovieId, movie);
+      if (!movieReady) {
+        return res.status(404).json({ error: "Movie metadata not found" });
+      }
+
       await db.insert(swipes)
-        .values({ userId, movieId, action, timestamp: new Date() })
+        .values({ userId, movieId: normalizedMovieId, action, timestamp: new Date() })
         .onConflictDoUpdate({
           target: [swipes.userId, swipes.movieId],
           set: { action, timestamp: new Date() }
@@ -358,11 +472,11 @@ export function createApp() {
       try {
         await db.update(swipes)
           .set({ action, timestamp: new Date() })
-          .where(and(eq(swipes.userId, userId), eq(swipes.movieId, movieId)));
+          .where(and(eq(swipes.userId, userId), eq(swipes.movieId, normalizedMovieId)));
 
         await db.execute(sql`
           INSERT INTO swipes (user_id, movie_id, action, timestamp)
-          VALUES (${userId}, ${movieId}, ${action}, NOW())
+          VALUES (${userId}, ${normalizedMovieId}, ${action}, NOW())
           ON CONFLICT (user_id, movie_id) DO UPDATE
           SET action = ${action}, timestamp = NOW()
         `);

@@ -39,10 +39,10 @@ const MAX_UNDO_HISTORY = 15;
 
 const getFiltersKey = (filters: SwipeFilters): string =>
   JSON.stringify({
-    vibe: filters.vibe,
     genres: [...filters.genres].sort((a, b) => a - b),
     decade: filters.decade,
-    maxRuntime: filters.maxRuntime,
+    runtime: filters.runtime,
+    minRating: filters.minRating,
   });
 
 const getAuthKey = (user: User | null): string | null => {
@@ -66,13 +66,19 @@ let cachedExhausted: boolean = false;
 const cachedInFlightSwipes = new Map<string, Promise<any>>();
 
 const areFiltersEqual = (a: SwipeFilters, b: SwipeFilters) =>
-  a.vibe === b.vibe &&
   a.decade === b.decade &&
-  a.maxRuntime === b.maxRuntime &&
+  a.runtime === b.runtime &&
+  a.minRating === b.minRating &&
   a.genres.length === b.genres.length &&
   a.genres.every((g, idx) => g === b.genres[idx]);
 
-export default function SwipeView({ onColorExtracted }: { onColorExtracted: (color: string) => void }) {
+export default function SwipeView({
+  onColorExtracted,
+  isSearchOpen = false,
+}: {
+  onColorExtracted: (color: string) => void;
+  isSearchOpen?: boolean;
+}) {
   const initialAuthKey = getAuthKey(auth.currentUser);
   const initialFilterKey = getFiltersKey(cachedFilters);
   const hasInitialCache =
@@ -223,7 +229,7 @@ export default function SwipeView({ onColorExtracted }: { onColorExtracted: (col
   };
 
   useEffect(() => {
-    if (!selectedMovie && !activeTrailerKey) return;
+    if ((!selectedMovie && !activeTrailerKey) || isSearchOpen) return;
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         if (activeTrailerKey) {
@@ -235,16 +241,16 @@ export default function SwipeView({ onColorExtracted }: { onColorExtracted: (col
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [selectedMovie, activeTrailerKey]);
+  }, [selectedMovie, activeTrailerKey, isSearchOpen]);
 
   const activeFilterKey = getFiltersKey(activeFilters);
 
   const handleApplyFilters = useCallback((nextFilters: SwipeFilters) => {
     const normalized: SwipeFilters = {
-      vibe: nextFilters.vibe,
       genres: [...nextFilters.genres].sort((a, b) => a - b),
       decade: nextFilters.decade,
-      maxRuntime: nextFilters.maxRuntime,
+      runtime: nextFilters.runtime,
+      minRating: nextFilters.minRating,
     };
 
     const currentNormalized: SwipeFilters = {
@@ -584,7 +590,7 @@ export default function SwipeView({ onColorExtracted }: { onColorExtracted: (col
   // Keyboard shortcuts for Undo: Z / Ctrl+Z / Cmd+Z / Backspace
   useEffect(() => {
     const handleUndoKeyDown = (e: KeyboardEvent) => {
-      if (selectedMovie || activeTrailerKey || isFilterOpen) return;
+      if (selectedMovie || activeTrailerKey || isFilterOpen || isSearchOpen) return;
       if (isSwipingRef.current) return;
       if (
         e.target instanceof HTMLInputElement ||
@@ -606,7 +612,7 @@ export default function SwipeView({ onColorExtracted }: { onColorExtracted: (col
 
     window.addEventListener('keydown', handleUndoKeyDown);
     return () => window.removeEventListener('keydown', handleUndoKeyDown);
-  }, [selectedMovie, activeTrailerKey, isFilterOpen, handleUndo]);
+  }, [selectedMovie, activeTrailerKey, isFilterOpen, isSearchOpen, handleUndo]);
 
   const stackMovies = movies.slice(currentIndex, currentIndex + 3);
   const canUndo = swipeHistory.length > 0;
@@ -754,7 +760,7 @@ export default function SwipeView({ onColorExtracted }: { onColorExtracted: (col
             className="w-12 h-12 border-4 border-white/10 border-t-[#c9c6c5] rounded-full mb-3"
           />
           <p className="text-white/40 text-xs font-medium animate-pulse">
-            {hasActiveFilters ? "Finding movies matching your vibe..." : "Loading fresh movies..."}
+            {hasActiveFilters ? "Finding movies matching your filters..." : "Loading fresh movies..."}
           </p>
         </div>
       ) : isErrorDeck ? (
@@ -864,7 +870,7 @@ export default function SwipeView({ onColorExtracted }: { onColorExtracted: (col
                   onSwipe={handleSwipe} 
                   onColorExtracted={onColorExtracted}
                   onClick={() => handleSelectMovie(m)}
-                  isActive={!selectedMovie && !isFilterOpen}
+                  isActive={!selectedMovie && !isFilterOpen && !isSearchOpen}
                   rewindFromAction={isRewoundCard ? rewindCard.action : null}
                   onRewindComplete={handleRewindComplete}
                   onSwipeStateChange={handleSwipeStateChange}

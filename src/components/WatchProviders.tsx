@@ -57,9 +57,10 @@ function detectBrowserRegion(): string | null {
 interface WatchProvidersProps {
   movieId: string;
   compact?: boolean;
+  monochrome?: boolean;
 }
 
-export default function WatchProviders({ movieId, compact = false }: WatchProvidersProps) {
+export default function WatchProviders({ movieId, compact = false, monochrome = false }: WatchProvidersProps) {
   const [selectedRegion, setSelectedRegion] = useState<RegionOption>(() => savedRegionPreference);
   const cacheKey = `${movieId}:${selectedRegion}`;
 
@@ -204,11 +205,18 @@ export default function WatchProviders({ movieId, compact = false }: WatchProvid
           {groups.map((group) => (
             <div key={group.key} className="space-y-1.5">
               <div className="flex items-center gap-1.5">
-                {group.highlighted && <span className="w-1.5 h-1.5 rounded-full bg-yellow-400" aria-hidden="true" />}
+                {group.highlighted && (
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full ${monochrome ? "bg-white" : "bg-yellow-400"}`}
+                    aria-hidden="true"
+                  />
+                )}
                 <span
                   className={
                     group.highlighted
-                      ? "text-[11px] font-semibold text-yellow-400"
+                      ? monochrome
+                        ? "text-[11px] font-semibold text-white/90"
+                        : "text-[11px] font-semibold text-yellow-400"
                       : "text-[11px] font-medium text-white/50"
                   }
                 >
@@ -225,7 +233,9 @@ export default function WatchProviders({ movieId, compact = false }: WatchProvid
                       decoding="async"
                       className={`w-9 h-9 rounded-[8px] border object-cover shadow-sm transition-transform duration-150 group-hover:-translate-y-0.5 group-hover:scale-105 ${
                         group.highlighted
-                          ? "border-yellow-400/25 group-hover:border-yellow-400/60"
+                          ? monochrome
+                            ? "border-white/25 group-hover:border-white/60"
+                            : "border-yellow-400/25 group-hover:border-yellow-400/60"
                           : "border-white/10 group-hover:border-white/35"
                       }`}
                     />

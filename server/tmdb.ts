@@ -212,30 +212,32 @@ export async function fetchMovieTrailer(id: string): Promise<string | null> {
   return null;
 }
 
-const creditsCache = new Map<string, { cast: string[]; duration?: string; synopsis?: string }>();
+const creditsCache = new Map<string, { cast: string[]; duration?: string; synopsis?: string; imdb_id?: string | null }>();
 
-export async function fetchMovieCredits(id: string): Promise<{ cast: string[]; duration?: string; synopsis?: string }> {
+export async function fetchMovieCredits(id: string): Promise<{ cast: string[]; duration?: string; synopsis?: string; imdb_id?: string | null }> {
   if (creditsCache.has(id)) {
     return creditsCache.get(id)!;
   }
 
   let dbDuration: string | undefined;
   let dbSynopsis: string | undefined;
+  let dbImdbId: string | null = null;
   try {
-    const movieRow = (await db.execute(sql`SELECT duration, synopsis FROM movies WHERE id = ${id}`)).rows?.[0] as any;
+    const movieRow = (await db.execute(sql`SELECT duration, synopsis, imdb_id FROM movies WHERE id = ${id}`)).rows?.[0] as any;
     if (movieRow) {
       if (movieRow.duration) dbDuration = movieRow.duration;
       if (movieRow.synopsis && movieRow.synopsis !== 'No synopsis available.') dbSynopsis = movieRow.synopsis;
+      if (movieRow.imdb_id) dbImdbId = movieRow.imdb_id;
     }
   } catch (_) {}
 
   if (!TMDB_API_KEY) {
-    return { cast: [], duration: dbDuration, synopsis: dbSynopsis };
+    return { cast: [], duration: dbDuration, synopsis: dbSynopsis, imdb_id: dbImdbId };
   }
   try {
     const res = await fetch(`${TMDB_BASE_URL}/movie/${encodeURIComponent(id)}?api_key=${TMDB_API_KEY}&language=en-US&append_to_response=credits`);
     if (!res.ok) {
-      return { cast: [], duration: dbDuration, synopsis: dbSynopsis };
+      return { cast: [], duration: dbDuration, synopsis: dbSynopsis, imdb_id: dbImdbId };
     }
     const data = await res.json();
     const cast = (data.credits?.cast || [])
@@ -245,17 +247,19 @@ export async function fetchMovieCredits(id: string): Promise<{ cast: string[]; d
 
     const duration = data.runtime ? `${data.runtime}m` : dbDuration;
     const synopsis = data.overview || dbSynopsis;
+    const imdb_id = data.imdb_id || dbImdbId || null;
 
-    const result = { cast, duration, synopsis };
+    const result = { cast, duration, synopsis, imdb_id };
     creditsCache.set(id, result);
 
-    if (duration || synopsis) {
+    if (duration || synopsis || imdb_id) {
       try {
         await db.execute(sql`
           UPDATE movies 
           SET 
             duration = COALESCE(NULLIF(duration, ''), ${duration || null}),
-            synopsis = CASE WHEN synopsis = 'No synopsis available.' OR synopsis IS NULL THEN ${synopsis || 'No synopsis available.'} ELSE synopsis END
+            synopsis = CASE WHEN synopsis = 'No synopsis available.' OR synopsis IS NULL THEN ${synopsis || 'No synopsis available.'} ELSE synopsis END,
+            imdb_id = COALESCE(NULLIF(imdb_id, ''), ${imdb_id})
           WHERE id = ${id}
         `);
       } catch (_) {}
@@ -264,7 +268,7 @@ export async function fetchMovieCredits(id: string): Promise<{ cast: string[]; d
     return result;
   } catch (e) {
     console.error("Failed to fetch credits from TMDB", e);
-    return { cast: [], duration: dbDuration, synopsis: dbSynopsis };
+    return { cast: [], duration: dbDuration, synopsis: dbSynopsis, imdb_id: dbImdbId };
   }
 }
 
@@ -380,14 +384,21 @@ export async function fetchMovieWatchProviders(id: string, requestedRegion: stri
   }
 }
 
-export type DiscoverVibe = 'mind-bending' | 'cozy' | 'hidden-gems' | 'adrenaline' | 'acclaimed';
-export type DiscoverDecade = '2020s' | '2010s' | '2000s' | '1990s' | 'classic';
+export type DiscoverDecade =
+  | '2020s'
+  | '2010s'
+  | '2000s'
+  | '1990s'
+  | '1980s'
+  | '1970s'
+  | 'classic';
 
 export interface MovieDiscoverFilters {
-  vibe?: DiscoverVibe;
   genres?: number[];
   decade?: DiscoverDecade;
   maxRuntime?: number;
+  minRuntime?: number;
+  minRating?: number;
 }
 
 export async function discoverFilteredMovies(
@@ -409,51 +420,10 @@ export async function discoverFilteredMovies(
     'vote_count.gte': '100',
   });
 
-  // Vibe preset mapping
-  let vibeGenres: string | null = null;
-  let withoutGenres: number[] = [];
-
-  switch (filters.vibe) {
-    case 'mind-bending':
-      vibeGenres = '878|9648|53';
-      params.set('vote_average.gte', '7.0');
-      params.set('vote_count.gte', '300');
-      break;
-    case 'cozy':
-      vibeGenres = '35|10751|16|10749';
-      withoutGenres = [27, 53];
-      params.set('vote_average.gte', '6.8');
-      break;
-    case 'hidden-gems':
-      params.set('vote_average.gte', '7.3');
-      params.set('vote_count.gte', '60');
-      params.set('vote_count.lte', '1200');
-      params.set('sort_by', 'vote_average.desc');
-      break;
-    case 'adrenaline':
-      vibeGenres = '28|12|80';
-      params.set('vote_average.gte', '6.5');
-      params.set('vote_count.gte', '250');
-      break;
-    case 'acclaimed':
-      params.set('vote_average.gte', '7.8');
-      params.set('vote_count.gte', '1000');
-      params.set('sort_by', 'vote_average.desc');
-      break;
-  }
-
-  // Genre mapping: explicit genres take priority cleanly (pipe OR-logic) so vibe + genre combos never yield empty intersections
+  // Genre mapping (pipe OR-logic across selected genres)
   const explicitGenres = (filters.genres || []).filter((id) => Number.isInteger(id) && id > 0);
   if (explicitGenres.length > 0) {
     params.set('with_genres', explicitGenres.join('|'));
-    // Remove any explicitly requested genre from vibe's without_genres so TMDB doesn't contradict itself
-    withoutGenres = withoutGenres.filter((id) => !explicitGenres.includes(id));
-  } else if (vibeGenres) {
-    params.set('with_genres', vibeGenres);
-  }
-
-  if (withoutGenres.length > 0) {
-    params.set('without_genres', withoutGenres.join(','));
   }
 
   // Decade mapping
@@ -474,15 +444,38 @@ export async function discoverFilteredMovies(
       params.set('primary_release_date.gte', '1990-01-01');
       params.set('primary_release_date.lte', '1999-12-31');
       break;
-    case 'classic':
+    case '1980s':
+      params.set('primary_release_date.gte', '1980-01-01');
       params.set('primary_release_date.lte', '1989-12-31');
+      break;
+    case '1970s':
+      params.set('primary_release_date.gte', '1970-01-01');
+      params.set('primary_release_date.lte', '1979-12-31');
+      break;
+    case 'classic':
+      params.set('primary_release_date.lte', '1969-12-31');
       break;
   }
 
-  // Max runtime mapping (plus minimum 40m floor to avoid short clips)
+  // Runtime mapping: support both upper bound (maxRuntime) and lower bound (minRuntime, e.g. 2.5h+)
+  if (typeof filters.minRuntime === 'number' && filters.minRuntime >= 40) {
+    params.set('with_runtime.gte', String(Math.floor(filters.minRuntime)));
+  }
   if (typeof filters.maxRuntime === 'number' && filters.maxRuntime >= 40) {
     params.set('with_runtime.lte', String(Math.floor(filters.maxRuntime)));
-    params.set('with_runtime.gte', '40');
+    if (typeof filters.minRuntime !== 'number') {
+      params.set('with_runtime.gte', '40');
+    }
+  }
+
+  // Minimum rating mapping
+  if (
+    typeof filters.minRating === 'number' &&
+    Number.isFinite(filters.minRating) &&
+    filters.minRating > 0 &&
+    filters.minRating <= 10
+  ) {
+    params.set('vote_average.gte', String(filters.minRating));
   }
 
   // Loop up to 3 TMDB pages if fewer than 5 unseen movies survive swiped/cooldown exclusions
@@ -592,5 +585,216 @@ export async function discoverFilteredMovies(
   );
 
   return enriched;
+}
+
+export interface SearchTMDBMovie {
+  id: string;
+  title: string;
+  year: number;
+  genre: string;
+  genres: string[];
+  duration: string;
+  synopsis: string;
+  overview: string;
+  poster_url: string | null;
+  poster: string | null;
+  rating: number;
+  imdb_id: string | null;
+  trailer_key: string | null;
+}
+
+export async function searchTMDBMovies(query: string): Promise<SearchTMDBMovie[]> {
+  const cleanQuery = query.trim();
+  if (!TMDB_API_KEY || cleanQuery.length < 2) {
+    return [];
+  }
+
+  try {
+    const params = new URLSearchParams({
+      api_key: TMDB_API_KEY,
+      query: cleanQuery,
+      include_adult: 'false',
+      language: 'en-US',
+      page: '1',
+    });
+
+    const res = await fetch(`${TMDB_BASE_URL}/search/movie?${params.toString()}`);
+    if (!res.ok) {
+      console.error("TMDB search error", res.status, await res.text());
+      return [];
+    }
+
+    const data = await res.json();
+    const rawResults = Array.isArray(data?.results) ? data.results : [];
+    const validEntries = rawResults.filter(
+      (m: any) => m && m.id && typeof m.title === 'string' && m.title.trim().length > 0
+    );
+    const withPoster = validEntries.filter((m: any) => Boolean(m.poster_path));
+    const selected = (withPoster.length > 0 ? withPoster : validEntries).slice(0, 10);
+
+    return selected.map((m: any) => {
+      const year = m.release_date ? parseInt(String(m.release_date).split('-')[0], 10) || 0 : 0;
+      const genresList: string[] = (m.genre_ids || [])
+        .map((gid: number) => GENRES[gid])
+        .filter(Boolean);
+      const posterUrl = m.poster_path ? `https://image.tmdb.org/t/p/w500${m.poster_path}` : null;
+      const overview =
+        typeof m.overview === 'string' && m.overview.trim().length > 0
+          ? m.overview.trim()
+          : 'No synopsis available.';
+      const rating = m.vote_average ? parseFloat(Number(m.vote_average).toFixed(1)) : 0;
+
+      return {
+        id: String(m.id),
+        title: m.title.trim(),
+        year,
+        genre: genresList.join(', ') || 'Unknown',
+        genres: genresList,
+        duration: '',
+        synopsis: overview,
+        overview,
+        poster_url: posterUrl,
+        poster: posterUrl,
+        rating,
+        imdb_id: null,
+        trailer_key: null,
+      };
+    });
+  } catch (e) {
+    console.error("Failed to search TMDB movies", e);
+    return [];
+  }
+}
+
+export interface MovieUpsertFallback {
+  title?: string;
+  year?: number;
+  genre?: string;
+  genres?: string[];
+  duration?: string;
+  synopsis?: string;
+  overview?: string;
+  poster_url?: string | null;
+  poster?: string | null;
+  rating?: number;
+  imdb_id?: string | null;
+  trailer_key?: string | null;
+}
+
+export async function ensureMovieInDb(
+  movieId: string,
+  fallback?: MovieUpsertFallback
+): Promise<boolean> {
+  const idStr = String(movieId).trim();
+  if (!idStr) return false;
+
+  try {
+    const existing = (await db.execute(sql`SELECT id FROM movies WHERE id = ${idStr}`)).rows?.[0];
+    if (existing) {
+      return true;
+    }
+  } catch (e) {
+    console.error("Error checking movie existence:", e);
+  }
+
+  let title = typeof fallback?.title === 'string' && fallback.title.trim() ? fallback.title.trim() : '';
+  let year = typeof fallback?.year === 'number' && Number.isFinite(fallback.year) ? Math.trunc(fallback.year) : 0;
+  let genre =
+    (typeof fallback?.genre === 'string' && fallback.genre.trim()) ||
+    (Array.isArray(fallback?.genres) && fallback.genres.length > 0 ? fallback.genres.join(', ') : '') ||
+    '';
+  let duration = typeof fallback?.duration === 'string' && fallback.duration.trim() ? fallback.duration.trim() : '';
+  let synopsis =
+    (typeof fallback?.synopsis === 'string' && fallback.synopsis.trim()) ||
+    (typeof fallback?.overview === 'string' && fallback.overview.trim()) ||
+    '';
+  let posterUrl: string | null = fallback?.poster_url ?? fallback?.poster ?? null;
+  let rating = typeof fallback?.rating === 'number' && Number.isFinite(fallback.rating) ? fallback.rating : 0;
+  let imdbId: string | null = fallback?.imdb_id ?? null;
+  let trailerKey: string | null = fallback?.trailer_key ?? null;
+
+  if (TMDB_API_KEY) {
+    try {
+      const detailRes = await fetch(
+        `${TMDB_BASE_URL}/movie/${encodeURIComponent(idStr)}?api_key=${TMDB_API_KEY}&language=en-US&append_to_response=videos`
+      );
+      if (detailRes.ok) {
+        const d = await detailRes.json();
+        if (d?.title) title = String(d.title).trim();
+        if (d?.release_date) {
+          const parsedYear = parseInt(String(d.release_date).split('-')[0], 10);
+          if (Number.isFinite(parsedYear)) year = parsedYear;
+        }
+        if (Array.isArray(d?.genres) && d.genres.length > 0) {
+          genre = d.genres.map((g: any) => g?.name).filter(Boolean).join(', ');
+        }
+        if (typeof d?.runtime === 'number' && d.runtime > 0) {
+          duration = `${d.runtime}m`;
+        }
+        if (typeof d?.overview === 'string' && d.overview.trim()) {
+          synopsis = d.overview.trim();
+        }
+        if (d?.poster_path) {
+          posterUrl = `https://image.tmdb.org/t/p/w500${d.poster_path}`;
+        }
+        if (typeof d?.vote_average === 'number') {
+          rating = parseFloat(d.vote_average.toFixed(1));
+        }
+        if (d?.imdb_id) {
+          imdbId = String(d.imdb_id);
+        }
+        if (Array.isArray(d?.videos?.results)) {
+          const trailer =
+            d.videos.results.find((v: any) => v.site === 'YouTube' && v.type === 'Trailer' && v.official) ||
+            d.videos.results.find((v: any) => v.site === 'YouTube' && v.type === 'Trailer') ||
+            d.videos.results.find((v: any) => v.site === 'YouTube' && (v.type === 'Teaser' || v.type === 'Clip'));
+          if (trailer?.key) {
+            trailerKey = String(trailer.key);
+          }
+        }
+      }
+    } catch (e) {
+      console.error("Failed to fetch movie details from TMDB for upsert:", e);
+    }
+  }
+
+  if (!title) {
+    return false;
+  }
+
+  try {
+    await db
+      .insert(movies)
+      .values({
+        id: idStr,
+        title,
+        year,
+        genre: genre || 'Unknown',
+        duration: duration || '120m',
+        synopsis: synopsis || 'No synopsis available.',
+        posterUrl,
+        rating,
+        imdbId,
+        trailerKey,
+      })
+      .onConflictDoUpdate({
+        target: movies.id,
+        set: {
+          title,
+          year: year || sql`movies.year`,
+          genre: genre || sql`movies.genre`,
+          duration: duration || sql`movies.duration`,
+          synopsis: synopsis || sql`movies.synopsis`,
+          posterUrl: posterUrl || sql`movies.poster_url`,
+          rating: rating || sql`movies.rating`,
+          imdbId: imdbId || sql`movies.imdb_id`,
+          trailerKey: trailerKey || sql`movies.trailer_key`,
+        },
+      });
+    return true;
+  } catch (e) {
+    console.error("Failed to upsert movie into DB:", e);
+    return false;
+  }
 }
 

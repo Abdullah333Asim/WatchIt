@@ -68,12 +68,14 @@ body {
   background: #555; 
 }
 
-.custom-scrollbar {
-  scrollbar-color: #3f3f46 transparent;
-  scrollbar-width: thin;
-}
 .custom-scrollbar::-webkit-scrollbar {
   width: 6px;
+  height: 6px;
+}
+.custom-scrollbar::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
 }
 .custom-scrollbar::-webkit-scrollbar-track {
   background: transparent;
@@ -84,6 +86,12 @@ body {
 }
 .custom-scrollbar::-webkit-scrollbar-thumb:hover {
   background: #52525b;
+}
+@supports not selector(::-webkit-scrollbar) {
+  .custom-scrollbar {
+    scrollbar-color: #3f3f46 transparent;
+    scrollbar-width: thin;
+  }
 }
 
 dialog.filters-dialog {

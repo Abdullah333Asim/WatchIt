@@ -203,12 +203,14 @@ export default function ProfileView({ onViewList, isActive = true }: { onViewLis
     document.addEventListener('visibilitychange', handleVisibility);
     window.addEventListener('watchit:tab-activated', handleTabActivated);
     window.addEventListener('watchit:swipe-saved', handleSwipeSaved);
+    window.addEventListener('watchit:swipes-updated', handleSwipeSaved);
 
     return () => {
       window.removeEventListener('focus', handleFocus);
       document.removeEventListener('visibilitychange', handleVisibility);
       window.removeEventListener('watchit:tab-activated', handleTabActivated);
       window.removeEventListener('watchit:swipe-saved', handleSwipeSaved);
+      window.removeEventListener('watchit:swipes-updated', handleSwipeSaved);
     };
   }, []);
 
