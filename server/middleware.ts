@@ -12,6 +12,67 @@ export interface AuthRequest extends Request {
 
 const JWT_SECRET = process.env.JWT_SECRET || 'super-secret-guest-key';
 
+const MAX_SYNCED_USERS = 2000;
+const syncedUserIds = new Set<string>();
+const inFlightUserSyncs = new Map<string, Promise<boolean>>();
+
+function markUserSynced(uid: string): void {
+  if (syncedUserIds.has(uid)) return;
+  if (syncedUserIds.size >= MAX_SYNCED_USERS) {
+    const oldest = syncedUserIds.values().next().value;
+    if (oldest !== undefined) {
+      syncedUserIds.delete(oldest);
+    }
+  }
+  syncedUserIds.add(uid);
+}
+
+function syncUserInDb(
+  uid: string,
+  isGuestToken: boolean,
+  verifiedUser: DecodedIdToken | any
+): Promise<boolean> {
+  const syncKey = `${isGuestToken ? 'guest' : 'firebase'}:${uid}`;
+  const existing = inFlightUserSyncs.get(syncKey);
+  if (existing) {
+    return existing;
+  }
+
+  const syncPromise = (async () => {
+    if (isGuestToken) {
+      const userExists = (
+        await db.select({ id: users.id }).from(users).where(eq(users.id, uid))
+      ).at(0);
+      return Boolean(userExists);
+    }
+
+    await db
+      .insert(users)
+      .values({
+        id: uid,
+        name: verifiedUser.name || 'Anonymous',
+        email: verifiedUser.email,
+        bio: 'Cinephile',
+        avatarUrl:
+          verifiedUser.picture ||
+          `https://api.dicebear.com/7.x/avataaars/svg?seed=${uid}`,
+        tasteDna: JSON.stringify({}),
+      })
+      .onConflictDoNothing();
+
+    return true;
+  })();
+
+  const tracked = syncPromise.finally(() => {
+    if (inFlightUserSyncs.get(syncKey) === tracked) {
+      inFlightUserSyncs.delete(syncKey);
+    }
+  });
+
+  inFlightUserSyncs.set(syncKey, tracked);
+  return tracked;
+}
+
 export const requireAuth = async (
   req: AuthRequest,
   res: Response,
@@ -22,47 +83,59 @@ export const requireAuth = async (
     return res.status(401).json({ error: 'Unauthorized: Missing token' });
   }
 
-  const token = authHeader.split('Bearer ')[1];
+  const token = authHeader.slice('Bearer '.length).trim();
+  if (!token) {
+    return res.status(401).json({ error: 'Unauthorized: Missing token' });
+  }
 
+  const decodedHeader = jwt.decode(token, { complete: true }) as
+    | { header?: { alg?: string } }
+    | null;
+  const isGuestToken = decodedHeader?.header?.alg === 'HS256';
+
+  let verifiedUser: DecodedIdToken | any;
+
+  // 1. Token verification only: strictly return 401 on missing/invalid/expired tokens
   try {
-    const decodedToken = await adminAuth.verifyIdToken(token);
-    req.user = decodedToken;
-    
-    // Ensure user exists in db
-    await db.insert(users).values({
-      id: decodedToken.uid,
-      name: decodedToken.name || 'Anonymous',
-      email: decodedToken.email,
-      bio: 'Cinephile',
-      avatarUrl: decodedToken.picture || `https://api.dicebear.com/7.x/avataaars/svg?seed=${decodedToken.uid}`,
-      tasteDna: JSON.stringify({})
-    }).onConflictDoNothing();
-    
-    return next();
-  } catch (error) {
-    const decodedToken = jwt.decode(token, { complete: true }) as
-      | { header?: { alg?: string } }
-      | null;
-
-    if (decodedToken?.header?.alg !== 'HS256') {
-      console.error('Error verifying Firebase ID token:', error);
-      return res.status(401).json({ error: 'Unauthorized: Invalid token' });
-    }
-
-    // Fallback: try decoding custom JWT for guest users
-    try {
+    if (isGuestToken) {
       const decodedGuest = jwt.verify(token, JWT_SECRET, { algorithms: ['HS256'] }) as any;
-      const userExists = (await db.select().from(users).where(eq(users.id, decodedGuest.uid))).at(0);
-      if (!userExists) {
+      if (!decodedGuest?.uid || typeof decodedGuest.uid !== 'string') {
+        return res.status(401).json({ error: 'Unauthorized: Invalid token' });
+      }
+      verifiedUser = decodedGuest;
+    } else {
+      verifiedUser = await adminAuth.verifyIdToken(token);
+    }
+  } catch (authError) {
+    console.error(
+      isGuestToken
+        ? 'Error verifying custom guest JWT:'
+        : 'Error verifying Firebase ID token:',
+      authError
+    );
+    return res.status(401).json({ error: 'Unauthorized: Invalid token' });
+  }
+
+  req.user = verifiedUser;
+  const uid: string = verifiedUser.uid;
+
+  // 2. Database user sync/verification (isolated from auth errors and cached per process)
+  if (!syncedUserIds.has(uid)) {
+    try {
+      const userReady = await syncUserInDb(uid, isGuestToken, verifiedUser);
+      if (!userReady) {
         return res.status(401).json({ error: 'Unauthorized: User not found' });
       }
-      req.user = decodedGuest;
-      return next();
-    } catch (jwtError) {
-      console.error('Error verifying Firebase ID token and custom JWT:', error, jwtError);
-      return res.status(401).json({ error: 'Unauthorized: Invalid token' });
+      markUserSynced(uid);
+    } catch (dbError) {
+      console.error('Database error during authenticated user sync:', dbError);
+      return res
+        .status(503)
+        .json({ error: 'Database temporarily unavailable, please retry.' });
     }
   }
+
+  return next();
 };
 
 export const optionalAuth = async (
@@ -75,37 +148,41 @@ export const optionalAuth = async (
     return next();
   }
 
-  const token = authHeader.split('Bearer ')[1]?.trim();
+  const token = authHeader.slice('Bearer '.length).trim();
   if (!token) {
     return next();
   }
 
-  try {
-    const decodedToken = await adminAuth.verifyIdToken(token);
-    req.user = decodedToken;
-    return next();
-  } catch {
-    const decodedHeader = jwt.decode(token, { complete: true }) as
-      | { header?: { alg?: string } }
-      | null;
+  const decodedHeader = jwt.decode(token, { complete: true }) as
+    | { header?: { alg?: string } }
+    | null;
+  const isGuestToken = decodedHeader?.header?.alg === 'HS256';
 
-    if (decodedHeader?.header?.alg !== 'HS256') {
-      return next();
-    }
-
+  if (!isGuestToken) {
     try {
-      const decodedGuest = jwt.verify(token, JWT_SECRET, { algorithms: ['HS256'] }) as any;
-      if (decodedGuest?.uid) {
-        const userExists = (
-          await db.select({ id: users.id }).from(users).where(eq(users.id, decodedGuest.uid))
-        ).at(0);
-        if (userExists) {
-          req.user = decodedGuest;
-        }
-      }
+      const decodedToken = await adminAuth.verifyIdToken(token);
+      req.user = decodedToken;
     } catch {
       // Ignore expired/invalid tokens for unauthenticated public routes
     }
     return next();
   }
+
+  try {
+    const decodedGuest = jwt.verify(token, JWT_SECRET, { algorithms: ['HS256'] }) as any;
+    if (decodedGuest?.uid && typeof decodedGuest.uid === 'string') {
+      if (syncedUserIds.has(decodedGuest.uid)) {
+        req.user = decodedGuest;
+      } else {
+        const userExists = await syncUserInDb(decodedGuest.uid, true, decodedGuest);
+        if (userExists) {
+          markUserSynced(decodedGuest.uid);
+          req.user = decodedGuest;
+        }
+      }
+    }
+  } catch {
+    // Ignore expired/invalid tokens or transient DB errors for public routes
+  }
+  return next();
 };

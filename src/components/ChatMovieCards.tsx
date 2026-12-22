@@ -1,6 +1,6 @@
 import { useState, memo } from "react";
 import { Bookmark, Check, Play, Star, Film } from "lucide-react";
-import { fetchWithUser } from "../lib/api";
+import { fetchWithUser, enqueueSwipeMutation, setLastSwipeOutcome } from "../lib/api";
 import { isTvMedia, getMediaType, type MediaType } from "../lib/media";
 import type { MovieSentiment } from "./SentimentPicker";
 
@@ -32,7 +32,7 @@ interface ChatMovieCardsProps {
   onWatchTrailer: (movie: ChatMovie) => void;
 }
 
-const inFlightMovieActions = new Map<string, Promise<void>>();
+const latestChatActionSeq = new Map<string, number>();
 
 export function toggleChatMovieSwipe(
   movie: ChatMovie,
@@ -48,16 +48,19 @@ export function toggleChatMovieSwipe(
   const prevAction = movie.userAction;
   const isRemoving = prevAction === targetAction;
   const nextAction: ChatMovieAction | null = isRemoving ? null : targetAction;
+  const actionSeq = (latestChatActionSeq.get(movie.id) ?? 0) + 1;
+  latestChatActionSeq.set(movie.id, actionSeq);
 
   onOptimisticChange(movie.id, nextAction);
 
-  const performRequest = () => {
+  const performRequest = async () => {
     if (isRemoving) {
-      return fetchWithUser(`/api/swipe/${encodeURIComponent(movie.id)}`, {
+      const res = await fetchWithUser(`/api/swipe/${encodeURIComponent(movie.id)}`, {
         method: "DELETE",
-      }).then((res) => {
-        if (!res.ok) throw new Error(`Failed to remove status (${res.status})`);
       });
+      setLastSwipeOutcome(movie.id, { action: null, ok: res.ok });
+      if (!res.ok) throw new Error(`Failed to remove status (${res.status})`);
+      return;
     }
 
     const resolvedSynopsis =
@@ -66,7 +69,7 @@ export function toggleChatMovieSwipe(
         ? movie.synopsis
         : movie.overview);
 
-    return fetchWithUser("/api/swipe", {
+    const res = await fetchWithUser("/api/swipe", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -88,15 +91,12 @@ export function toggleChatMovieSwipe(
           media_type: getMediaType(movie),
         },
       }),
-    }).then((res) => {
-      if (!res.ok) throw new Error(`Failed to save status (${res.status})`);
     });
+    setLastSwipeOutcome(movie.id, { action: targetAction, ok: res.ok });
+    if (!res.ok) throw new Error(`Failed to save status (${res.status})`);
   };
 
-  const prev = inFlightMovieActions.get(movie.id) ?? Promise.resolve();
-  const next = prev
-    .catch(() => {})
-    .then(performRequest)
+  return enqueueSwipeMutation(movie.id, performRequest)
     .then(() => {
       window.dispatchEvent(new Event("watchit:swipes-updated"));
       window.dispatchEvent(
@@ -107,16 +107,11 @@ export function toggleChatMovieSwipe(
     })
     .catch((err) => {
       console.error("Chat movie action failed:", err);
-      onOptimisticChange(movie.id, prevAction);
-    })
-    .finally(() => {
-      if (inFlightMovieActions.get(movie.id) === next) {
-        inFlightMovieActions.delete(movie.id);
+      setLastSwipeOutcome(movie.id, { action: nextAction, ok: false });
+      if (latestChatActionSeq.get(movie.id) === actionSeq) {
+        onOptimisticChange(movie.id, prevAction);
       }
     });
-
-  inFlightMovieActions.set(movie.id, next);
-  return next;
 }
 
 const ChatMovieCard = memo(function ChatMovieCard({

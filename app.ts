@@ -466,6 +466,31 @@ export function createApp() {
   type NormalizedSwipeAction = "Watched" | "Watchlist" | "Pass" | null;
   const VALID_SENTIMENTS = new Set<SwipeSentiment>(["loved", "meh", "disliked"]);
 
+  const isTransientDbError = (error: unknown): boolean => {
+    const err = error as {
+      code?: string;
+      message?: string;
+      cause?: { code?: string; message?: string };
+    } | null;
+    const code = err?.code || err?.cause?.code || "";
+    const message = `${err?.message || ""} ${err?.cause?.message || ""}`;
+    if (
+      code === "ETIMEDOUT" ||
+      code === "ECONNRESET" ||
+      code === "ECONNREFUSED" ||
+      code === "EPIPE" ||
+      code === "57P01" ||
+      code === "57P02" ||
+      code === "57P03" ||
+      code.startsWith("08")
+    ) {
+      return true;
+    }
+    return /timeout exceeded when trying to connect|connection terminated|connect ETIMEDOUT|Client has encountered a connection error|socket hang up/i.test(
+      message
+    );
+  };
+
   const normalizeSwipeAction = (action: string | null | undefined): NormalizedSwipeAction => {
     if (action === "Watched") return "Watched";
     if (action === "Watchlist") return "Watchlist";
@@ -611,6 +636,9 @@ export function createApp() {
       return res.json({ success: true });
     } catch (insertError: any) {
       console.error("Swipe Save Failed (Insert/Upsert):", insertError);
+      if (isTransientDbError(insertError)) {
+        return res.status(503).json({ error: "Database temporarily unavailable, please retry." });
+      }
       try {
         await db.update(swipes)
           .set({ action, sentiment: sentimentSet, timestamp: new Date() })
@@ -620,11 +648,23 @@ export function createApp() {
           INSERT INTO swipes (user_id, movie_id, action, sentiment, timestamp)
           VALUES (${userId}, ${normalizedMovieId}, ${action}, ${insertSentiment}, NOW())
           ON CONFLICT (user_id, movie_id) DO UPDATE
-          SET action = ${action}, timestamp = NOW()
+          SET
+            action = ${action},
+            sentiment = ${
+              action !== "Watched"
+                ? null
+                : parsedSentiment.provided
+                ? parsedSentiment.value
+                : sql`CASE WHEN swipes.action = 'Watched' THEN swipes.sentiment ELSE NULL END`
+            },
+            timestamp = NOW()
         `);
         return res.json({ success: true });
       } catch (fallbackError) {
         console.error("Swipe Save Failed:", fallbackError);
+        if (isTransientDbError(fallbackError)) {
+          return res.status(503).json({ error: "Database temporarily unavailable, please retry." });
+        }
         return res.status(500).json({ error: "Internal server error" });
       }
     }
@@ -638,6 +678,9 @@ export function createApp() {
       res.json({ success: true });
     } catch (error) {
       console.error("Delete swipe error", error);
+      if (isTransientDbError(error)) {
+        return res.status(503).json({ error: "Database temporarily unavailable, please retry." });
+      }
       res.status(500).json({ error: "Internal server error" });
     }
   });
@@ -662,6 +705,9 @@ export function createApp() {
       res.json({ success: true });
     } catch (error) {
       console.error("Put swipe error", error);
+      if (isTransientDbError(error)) {
+        return res.status(503).json({ error: "Database temporarily unavailable, please retry." });
+      }
       res.status(500).json({ error: "Internal server error" });
     }
   });
@@ -676,6 +722,8 @@ export function createApp() {
     if (!parsed.provided || !parsed.valid) {
       return res.status(400).json({ error: "sentiment must be 'loved', 'meh', 'disliked', or null" });
     }
+    const ensureWatched = req.body?.ensureWatched === true;
+    const movieFallback = req.body?.movie;
     try {
       const updated = await db
         .update(swipes)
@@ -688,12 +736,49 @@ export function createApp() {
           )
         )
         .returning({ movieId: swipes.movieId, sentiment: swipes.sentiment });
-      if (updated.length === 0) {
-        return res.status(404).json({ error: "Watched movie entry not found" });
+      if (updated.length > 0) {
+        return res.json({
+          success: true,
+          movieId: normalizedMovieId,
+          sentiment: normalizeStoredSentiment(updated[0].sentiment),
+        });
       }
-      return res.json({ success: true, movieId: normalizedMovieId, sentiment: parsed.value });
+
+      if (ensureWatched) {
+        const movieReady = await ensureMovieInDb(normalizedMovieId, movieFallback);
+        if (!movieReady) {
+          return res.status(404).json({ error: "Movie metadata not found" });
+        }
+        await db
+          .insert(swipes)
+          .values({
+            userId,
+            movieId: normalizedMovieId,
+            action: "Watched",
+            sentiment: parsed.value,
+            timestamp: new Date(),
+          })
+          .onConflictDoUpdate({
+            target: [swipes.userId, swipes.movieId],
+            set: {
+              action: "Watched",
+              sentiment: parsed.value,
+              timestamp: new Date(),
+            },
+          });
+        return res.json({
+          success: true,
+          movieId: normalizedMovieId,
+          sentiment: parsed.value,
+        });
+      }
+
+      return res.status(404).json({ error: "Watched movie entry not found" });
     } catch (error) {
       console.error("Patch sentiment error", error);
+      if (isTransientDbError(error)) {
+        return res.status(503).json({ error: "Database temporarily unavailable, please retry." });
+      }
       return res.status(500).json({ error: "Internal server error" });
     }
   });
@@ -776,6 +861,9 @@ export function createApp() {
       });
     } catch (error) {
       console.error("Get profile error", error);
+      if (isTransientDbError(error)) {
+        return res.status(503).json({ error: "Database temporarily unavailable, please retry." });
+      }
       res.status(500).json({ error: "Internal server error" });
     }
   });

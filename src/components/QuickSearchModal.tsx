@@ -19,7 +19,7 @@ import {
   Star,
   Loader2,
 } from "lucide-react";
-import { fetchWithUser } from "../lib/api";
+import { fetchWithUser, enqueueSwipeMutation, setLastSwipeOutcome } from "../lib/api";
 import { isTvMedia, getMediaType, getTmdbWebUrl, type MediaType, type MediaFilter } from "../lib/media";
 import WatchProviders from "./WatchProviders";
 import UserReviews from "./UserReviews";
@@ -106,7 +106,7 @@ export default function QuickSearchModal({ isOpen, onClose }: QuickSearchModalPr
   const searchAbortRef = useRef<AbortController | null>(null);
   const searchRequestIdRef = useRef(0);
   const prevQueryRef = useRef("");
-  const inFlightActionRef = useRef<Map<string, Promise<void>>>(new Map());
+  const latestActionSeqRef = useRef<Map<string, number>>(new Map());
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const inputId = useId();
   const listboxId = useId();
@@ -393,16 +393,19 @@ export default function QuickSearchModal({ isOpen, onClose }: QuickSearchModalPr
       const prevAction = movie.userAction;
       const isRemoving = prevAction === targetAction;
       const nextAction: QuickSearchAction | null = isRemoving ? null : targetAction;
+      const actionSeq = (latestActionSeqRef.current.get(movie.id) ?? 0) + 1;
+      latestActionSeqRef.current.set(movie.id, actionSeq);
 
       applyLocalAction(movie.id, nextAction);
 
-      const enqueue = () => {
+      const performRequest = async () => {
         if (isRemoving) {
-          return fetchWithUser(`/api/swipe/${encodeURIComponent(movie.id)}`, {
+          const res = await fetchWithUser(`/api/swipe/${encodeURIComponent(movie.id)}`, {
             method: "DELETE",
-          }).then((res) => {
-            if (!res.ok) throw new Error(`Failed to remove status (${res.status})`);
           });
+          setLastSwipeOutcome(movie.id, { action: null, ok: res.ok });
+          if (!res.ok) throw new Error(`Failed to remove status (${res.status})`);
+          return;
         }
 
         const resolvedDuration =
@@ -416,7 +419,7 @@ export default function QuickSearchModal({ isOpen, onClose }: QuickSearchModalPr
           movie.synopsis ||
           movie.overview;
 
-        return fetchWithUser("/api/swipe", {
+        const res = await fetchWithUser("/api/swipe", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -438,15 +441,12 @@ export default function QuickSearchModal({ isOpen, onClose }: QuickSearchModalPr
               media_type: getMediaType(movie),
             },
           }),
-        }).then((res) => {
-          if (!res.ok) throw new Error(`Failed to save status (${res.status})`);
         });
+        setLastSwipeOutcome(movie.id, { action: targetAction, ok: res.ok });
+        if (!res.ok) throw new Error(`Failed to save status (${res.status})`);
       };
 
-      const prevPromise = inFlightActionRef.current.get(movie.id) ?? Promise.resolve();
-      const chained = prevPromise
-        .catch(() => {})
-        .then(enqueue)
+      enqueueSwipeMutation(movie.id, performRequest)
         .then(() => {
           window.dispatchEvent(new Event("watchit:swipes-updated"));
           window.dispatchEvent(
@@ -468,16 +468,12 @@ export default function QuickSearchModal({ isOpen, onClose }: QuickSearchModalPr
         })
         .catch((err) => {
           console.error("Quick search action failed:", err);
-          applyLocalAction(movie.id, prevAction);
-          showActionFeedback("Couldn't update status");
-        })
-        .finally(() => {
-          if (inFlightActionRef.current.get(movie.id) === chained) {
-            inFlightActionRef.current.delete(movie.id);
+          setLastSwipeOutcome(movie.id, { action: nextAction, ok: false });
+          if (latestActionSeqRef.current.get(movie.id) === actionSeq) {
+            applyLocalAction(movie.id, prevAction);
           }
+          showActionFeedback("Couldn't update status");
         });
-
-      inFlightActionRef.current.set(movie.id, chained);
     },
     [applyLocalAction, detailExtra, selectedMovie?.id, showActionFeedback, trailerKey]
   );
@@ -951,6 +947,21 @@ export default function QuickSearchModal({ isOpen, onClose }: QuickSearchModalPr
                           movieId={selectedMovie.id}
                           value={selectedMovie.sentiment ?? null}
                           onChange={(next) => handleSentimentChange(selectedMovie.id, next)}
+                          movie={{
+                            id: selectedMovie.id,
+                            title: selectedMovie.title,
+                            year: selectedMovie.year,
+                            genre: selectedMovie.genre,
+                            genres: selectedMovie.genres,
+                            duration: resolvedDuration,
+                            synopsis: resolvedSynopsis,
+                            overview: resolvedSynopsis,
+                            poster_url: selectedMovie.poster_url ?? selectedMovie.poster,
+                            rating: selectedMovie.rating,
+                            imdb_id: resolvedImdbId,
+                            trailer_key: trailerKey ?? selectedMovie.trailer_key,
+                            media_type: getMediaType(selectedMovie),
+                          }}
                         />
                       )}
                     </div>

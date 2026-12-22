@@ -1,7 +1,12 @@
 import { useState, useEffect, useRef, useId } from "react";
 import { motion, AnimatePresence } from "motion/react";
 import { ChevronRight, Play, X, Camera, Star, ExternalLink, Film, Loader2, Check, Bookmark, Trash2, Share2, Copy } from "lucide-react";
-import { fetchWithUser } from "../lib/api";
+import {
+  fetchWithUser,
+  enqueueSwipeMutation,
+  getLatestSwipeMutationSeq,
+  setLastSwipeOutcome,
+} from "../lib/api";
 import { logout } from "../lib/firebase.ts";
 import { isTvMedia, getMediaType, getTmdbWebUrl, type MediaFilter } from "../lib/media";
 import { usePageMetaOverride } from "../hooks/usePageMeta";
@@ -168,9 +173,7 @@ export default function ProfileView({ onViewList, isActive = true }: { onViewLis
     fetchWithUser(`/api/profile?t=${Date.now()}`)
       .then(async (res) => {
         if (!res.ok) {
-          localStorage.removeItem('guest_token');
-          logout().then(() => window.location.reload());
-          throw new Error("Failed to fetch profile");
+          throw new Error(`Failed to fetch profile (${res.status})`);
         }
         return res.json();
       })
@@ -433,71 +436,119 @@ export default function ProfileView({ onViewList, isActive = true }: { onViewLis
     }
   };
 
-  const handleRemove = async (movieId: string) => {
-    try {
-      const removedMovie = profile?.history?.find((h: any) => h.id === movieId || h.movie_id === movieId);
-      const actionKey = removedMovie?.action === 'Watched' ? 'watched' : isPassAction(removedMovie?.action) ? 'pass' : 'watchlist';
-      setProfile((prev: any) => prev ? ({
-        ...prev,
-        counts: {
-          ...prev.counts,
-          [actionKey]: Math.max(0, (prev.counts?.[actionKey] || 0) - 1)
-        },
-        history: prev.history.filter((h: any) => h.movie_id !== movieId && h.id !== movieId)
-      }) : prev);
-      handleCloseMovie();
-      await fetchWithUser(`/api/swipe/${movieId}`, { method: 'DELETE' });
-    } catch (e) {
-      console.error(e);
-    }
+  const handleRemove = (movieId: string) => {
+    const removedMovie = profile?.history?.find((h: any) => h.id === movieId || h.movie_id === movieId);
+    const actionKey = removedMovie?.action === 'Watched' ? 'watched' : isPassAction(removedMovie?.action) ? 'pass' : 'watchlist';
+    setProfile((prev: any) => prev ? ({
+      ...prev,
+      counts: {
+        ...prev.counts,
+        [actionKey]: Math.max(0, (prev.counts?.[actionKey] || 0) - 1)
+      },
+      history: prev.history.filter((h: any) => h.movie_id !== movieId && h.id !== movieId)
+    }) : prev);
+    handleCloseMovie();
+
+    enqueueSwipeMutation(movieId, async (seq) => {
+      try {
+        const res = await fetchWithUser(`/api/swipe/${encodeURIComponent(movieId)}`, { method: 'DELETE' });
+        setLastSwipeOutcome(movieId, { action: null, ok: res.ok });
+        if (!res.ok) throw new Error(`Failed to remove swipe (${res.status})`);
+        return seq;
+      } catch (err) {
+        setLastSwipeOutcome(movieId, { action: null, ok: false });
+        throw err;
+      }
+    })
+      .then((seq) => {
+        if (getLatestSwipeMutationSeq(movieId) === seq) {
+          window.dispatchEvent(new CustomEvent('watchit:swipe-saved', { detail: { movieId, action: 'Undo' } }));
+        }
+      })
+      .catch((e) => {
+        console.error(e);
+        fetchProfileData();
+      });
   };
 
-  const handleMoveToWatched = async (movieId: string) => {
-    try {
-      const movie = profile?.history?.find((h: any) => h.id === movieId || h.movie_id === movieId);
-      const prevActionKey = isPassAction(movie?.action) ? 'pass' : movie?.action === 'Watchlist' ? 'watchlist' : null;
-      setProfile((prev: any) => prev ? ({
-        ...prev,
-        counts: {
-          ...prev.counts,
-          ...(prevActionKey ? { [prevActionKey]: Math.max(0, (prev.counts?.[prevActionKey] || 0) - 1) } : {}),
-          watched: (prev.counts?.watched || 0) + 1
-        },
-        history: prev.history.map((h: any) => (h.movie_id === movieId || h.id === movieId) ? { ...h, action: 'Watched' } : h)
-      }) : prev);
-      handleCloseMovie();
-      await fetchWithUser(`/api/swipe/${movieId}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'Watched' })
+  const handleMoveToWatched = (movieId: string) => {
+    const movie = profile?.history?.find((h: any) => h.id === movieId || h.movie_id === movieId);
+    const prevActionKey = isPassAction(movie?.action) ? 'pass' : movie?.action === 'Watchlist' ? 'watchlist' : null;
+    setProfile((prev: any) => prev ? ({
+      ...prev,
+      counts: {
+        ...prev.counts,
+        ...(prevActionKey ? { [prevActionKey]: Math.max(0, (prev.counts?.[prevActionKey] || 0) - 1) } : {}),
+        watched: (prev.counts?.watched || 0) + 1
+      },
+      history: prev.history.map((h: any) => (h.movie_id === movieId || h.id === movieId) ? { ...h, action: 'Watched' } : h)
+    }) : prev);
+    handleCloseMovie();
+
+    enqueueSwipeMutation(movieId, async (seq) => {
+      try {
+        const res = await fetchWithUser(`/api/swipe/${encodeURIComponent(movieId)}`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'Watched' })
+        });
+        setLastSwipeOutcome(movieId, { action: 'Watched', ok: res.ok });
+        if (!res.ok) throw new Error(`Failed to move to Watched (${res.status})`);
+        return seq;
+      } catch (err) {
+        setLastSwipeOutcome(movieId, { action: 'Watched', ok: false });
+        throw err;
+      }
+    })
+      .then((seq) => {
+        if (getLatestSwipeMutationSeq(movieId) === seq) {
+          window.dispatchEvent(new CustomEvent('watchit:swipe-saved', { detail: { movieId, action: 'Watched' } }));
+        }
+      })
+      .catch((e) => {
+        console.error(e);
+        fetchProfileData();
       });
-    } catch (e) {
-      console.error(e);
-    }
   };
 
-  const handleMoveToWatchlist = async (movieId: string) => {
-    try {
-      const movie = profile?.history?.find((h: any) => h.id === movieId || h.movie_id === movieId);
-      const prevActionKey = isPassAction(movie?.action) ? 'pass' : movie?.action === 'Watched' ? 'watched' : null;
-      setProfile((prev: any) => prev ? ({
-        ...prev,
-        counts: {
-          ...prev.counts,
-          ...(prevActionKey ? { [prevActionKey]: Math.max(0, (prev.counts?.[prevActionKey] || 0) - 1) } : {}),
-          watchlist: (prev.counts?.watchlist || 0) + 1
-        },
-        history: prev.history.map((h: any) => (h.movie_id === movieId || h.id === movieId) ? { ...h, action: 'Watchlist', sentiment: null } : h)
-      }) : prev);
-      handleCloseMovie();
-      await fetchWithUser(`/api/swipe/${movieId}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'Watchlist' })
+  const handleMoveToWatchlist = (movieId: string) => {
+    const movie = profile?.history?.find((h: any) => h.id === movieId || h.movie_id === movieId);
+    const prevActionKey = isPassAction(movie?.action) ? 'pass' : movie?.action === 'Watched' ? 'watched' : null;
+    setProfile((prev: any) => prev ? ({
+      ...prev,
+      counts: {
+        ...prev.counts,
+        ...(prevActionKey ? { [prevActionKey]: Math.max(0, (prev.counts?.[prevActionKey] || 0) - 1) } : {}),
+        watchlist: (prev.counts?.watchlist || 0) + 1
+      },
+      history: prev.history.map((h: any) => (h.movie_id === movieId || h.id === movieId) ? { ...h, action: 'Watchlist', sentiment: null } : h)
+    }) : prev);
+    handleCloseMovie();
+
+    enqueueSwipeMutation(movieId, async (seq) => {
+      try {
+        const res = await fetchWithUser(`/api/swipe/${encodeURIComponent(movieId)}`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'Watchlist' })
+        });
+        setLastSwipeOutcome(movieId, { action: 'Watchlist', ok: res.ok });
+        if (!res.ok) throw new Error(`Failed to move to Watchlist (${res.status})`);
+        return seq;
+      } catch (err) {
+        setLastSwipeOutcome(movieId, { action: 'Watchlist', ok: false });
+        throw err;
+      }
+    })
+      .then((seq) => {
+        if (getLatestSwipeMutationSeq(movieId) === seq) {
+          window.dispatchEvent(new CustomEvent('watchit:swipe-saved', { detail: { movieId, action: 'Watchlist' } }));
+        }
+      })
+      .catch((e) => {
+        console.error(e);
+        fetchProfileData();
       });
-    } catch (e) {
-      console.error(e);
-    }
   };
 
   const handleUpdateSentiment = (movieId: string, nextSentiment: MovieSentiment | null) => {
@@ -1186,6 +1237,20 @@ export default function ProfileView({ onViewList, isActive = true }: { onViewLis
                         movieId={selectedMovie.id}
                         value={selectedMovie.sentiment ?? null}
                         onChange={(next) => handleUpdateSentiment(selectedMovie.id, next)}
+                        movie={{
+                          id: selectedMovie.id,
+                          title: selectedMovie.title,
+                          year: selectedMovie.year,
+                          genre: selectedMovie.genre,
+                          duration,
+                          synopsis,
+                          overview: synopsis,
+                          poster_url: selectedMovie.poster_url ?? null,
+                          rating,
+                          imdb_id: imdbId,
+                          trailer_key: currentTrailerKey ?? selectedMovie.trailer_key ?? null,
+                          media_type: getMediaType(selectedMovie),
+                        }}
                         compact
                       />
                     )}

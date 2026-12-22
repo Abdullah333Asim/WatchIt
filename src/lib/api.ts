@@ -59,3 +59,59 @@ export async function fetchOptionalAuth(url: string, options: RequestInit = {}) 
 
   return fetch(url, { ...options, headers });
 }
+
+export interface SwipeMutationOutcome {
+  action: string | null;
+  ok: boolean;
+}
+
+const inFlightSwipeMutations = new Map<string, Promise<void>>();
+const swipeMutationSeqByMovie = new Map<string, number>();
+const lastSwipeOutcomeByMovie = new Map<string, SwipeMutationOutcome>();
+
+export function getLatestSwipeMutationSeq(movieId: string): number {
+  return swipeMutationSeqByMovie.get(String(movieId).trim()) ?? 0;
+}
+
+export function getLastSwipeOutcome(movieId: string): SwipeMutationOutcome | undefined {
+  return lastSwipeOutcomeByMovie.get(String(movieId).trim());
+}
+
+export function setLastSwipeOutcome(movieId: string, outcome: SwipeMutationOutcome): void {
+  const normalizedId = String(movieId).trim();
+  if (!normalizedId) return;
+  lastSwipeOutcomeByMovie.set(normalizedId, outcome);
+}
+
+/**
+ * Serializes all swipe and sentiment mutations (POST/PUT/DELETE /api/swipe and
+ * PATCH /api/swipe/:movieId/sentiment) per movieId across all views and modals so
+ * sentiment updates can never overtake an in-flight Watched insert.
+ */
+export function enqueueSwipeMutation<T>(
+  movieId: string,
+  task: (seq: number) => Promise<T>
+): Promise<T> {
+  const normalizedId = String(movieId).trim();
+  const seq = (swipeMutationSeqByMovie.get(normalizedId) ?? 0) + 1;
+  swipeMutationSeqByMovie.set(normalizedId, seq);
+
+  const prev = inFlightSwipeMutations.get(normalizedId) ?? Promise.resolve();
+  const resultPromise = prev
+    .catch(() => {})
+    .then(() => task(seq));
+
+  const settledSentinel = resultPromise
+    .then(
+      () => undefined,
+      () => undefined
+    )
+    .finally(() => {
+      if (inFlightSwipeMutations.get(normalizedId) === settledSentinel) {
+        inFlightSwipeMutations.delete(normalizedId);
+      }
+    });
+
+  inFlightSwipeMutations.set(normalizedId, settledSentinel);
+  return resultPromise;
+}

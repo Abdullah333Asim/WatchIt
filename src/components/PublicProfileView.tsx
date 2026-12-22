@@ -14,7 +14,12 @@ import {
   Lock,
   ArrowLeft,
 } from "lucide-react";
-import { fetchOptionalAuth, fetchWithUser } from "../lib/api";
+import {
+  fetchOptionalAuth,
+  fetchWithUser,
+  enqueueSwipeMutation,
+  setLastSwipeOutcome,
+} from "../lib/api";
 import { isTvMedia, getMediaType, getTmdbWebUrl, type MediaFilter, type MediaType } from "../lib/media";
 import { usePageMeta, usePageMetaOverride } from "../hooks/usePageMeta";
 import WatchProviders from "./WatchProviders";
@@ -290,12 +295,13 @@ export default function PublicProfileView({
       if (!isAuthenticated || data?.isOwner || savingWatchlistId === item.id) return;
 
       const prevAction = item.viewerAction;
+      const prevSentiment = item.viewerSentiment;
       const isRemoving = prevAction === "Watchlist";
       const nextAction: ViewerAction = isRemoving ? null : "Watchlist";
 
       setSavingWatchlistId(item.id);
 
-      const applyAction = (targetAction: ViewerAction) => {
+      const applyAction = (targetAction: ViewerAction, restoreSentiment?: MovieSentiment | null) => {
         setData((prev) =>
           prev
             ? {
@@ -305,7 +311,12 @@ export default function PublicProfileView({
                     ? {
                         ...it,
                         viewerAction: targetAction,
-                        viewerSentiment: targetAction === "Watched" ? it.viewerSentiment : null,
+                        viewerSentiment:
+                          targetAction === "Watched"
+                            ? restoreSentiment !== undefined
+                              ? restoreSentiment
+                              : it.viewerSentiment
+                            : null,
                       }
                     : it
                 ),
@@ -317,7 +328,12 @@ export default function PublicProfileView({
             ? {
                 ...prev,
                 viewerAction: targetAction,
-                viewerSentiment: targetAction === "Watched" ? prev.viewerSentiment : null,
+                viewerSentiment:
+                  targetAction === "Watched"
+                    ? restoreSentiment !== undefined
+                      ? restoreSentiment
+                      : prev.viewerSentiment
+                    : null,
               }
             : prev
         );
@@ -326,43 +342,51 @@ export default function PublicProfileView({
       applyAction(nextAction);
 
       try {
-        let res: Response;
-        if (isRemoving) {
-          res = await fetchWithUser(`/api/swipe/${encodeURIComponent(item.id)}`, {
-            method: "DELETE",
-          });
-        } else {
-          const resolvedSynopsis =
-            movieExtra.synopsis ||
-            (item.overview && item.overview !== "No synopsis available." ? item.overview : "");
-          res = await fetchWithUser("/api/swipe", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              movieId: item.id,
-              action: "Watchlist",
-              movie: {
-                id: item.id,
-                title: item.title,
-                year: item.year,
-                genre: item.genre,
-                genres: item.genres,
-                duration: movieExtra.duration || item.duration || "",
-                synopsis: resolvedSynopsis,
-                overview: resolvedSynopsis,
-                poster_url: item.poster_url ?? item.poster,
-                rating: item.rating,
-                imdb_id: movieExtra.imdb_id ?? item.imdb_id ?? null,
-                trailer_key: currentTrailerKey ?? item.trailer_key ?? null,
-                media_type: getMediaType(item),
-              },
-            }),
-          });
-        }
+        await enqueueSwipeMutation(item.id, async () => {
+          try {
+            let res: Response;
+            if (isRemoving) {
+              res = await fetchWithUser(`/api/swipe/${encodeURIComponent(item.id)}`, {
+                method: "DELETE",
+              });
+            } else {
+              const resolvedSynopsis =
+                movieExtra.synopsis ||
+                (item.overview && item.overview !== "No synopsis available." ? item.overview : "");
+              res = await fetchWithUser("/api/swipe", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  movieId: item.id,
+                  action: "Watchlist",
+                  movie: {
+                    id: item.id,
+                    title: item.title,
+                    year: item.year,
+                    genre: item.genre,
+                    genres: item.genres,
+                    duration: movieExtra.duration || item.duration || "",
+                    synopsis: resolvedSynopsis,
+                    overview: resolvedSynopsis,
+                    poster_url: item.poster_url ?? item.poster,
+                    rating: item.rating,
+                    imdb_id: movieExtra.imdb_id ?? item.imdb_id ?? null,
+                    trailer_key: currentTrailerKey ?? item.trailer_key ?? null,
+                    media_type: getMediaType(item),
+                  },
+                }),
+              });
+            }
 
-        if (!res.ok) {
-          throw new Error(`Watchlist update failed (${res.status})`);
-        }
+            setLastSwipeOutcome(item.id, { action: nextAction, ok: res.ok });
+            if (!res.ok) {
+              throw new Error(`Watchlist update failed (${res.status})`);
+            }
+          } catch (err) {
+            setLastSwipeOutcome(item.id, { action: nextAction, ok: false });
+            throw err;
+          }
+        });
 
         window.dispatchEvent(new Event("watchit:swipes-updated"));
         window.dispatchEvent(
@@ -372,7 +396,7 @@ export default function PublicProfileView({
         );
       } catch (err) {
         console.error("Failed to toggle visitor watchlist item:", err);
-        applyAction(prevAction);
+        applyAction(prevAction, prevSentiment);
       } finally {
         setSavingWatchlistId(null);
       }

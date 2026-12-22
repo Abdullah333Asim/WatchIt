@@ -1,44 +1,113 @@
-import { useId } from "react";
+import { useId, useRef } from "react";
 import { Heart, Meh, ThumbsDown } from "lucide-react";
-import { fetchWithUser } from "../lib/api";
+import {
+  fetchWithUser,
+  enqueueSwipeMutation,
+  getLatestSwipeMutationSeq,
+  getLastSwipeOutcome,
+  setLastSwipeOutcome,
+} from "../lib/api";
 
 export type MovieSentiment = "loved" | "meh" | "disliked";
 
-const inFlightSentimentByMovie = new Map<string, Promise<void>>();
+export interface SentimentMovieFallback {
+  id: string;
+  title: string;
+  year?: number;
+  genre?: string;
+  genres?: string[];
+  duration?: string;
+  synopsis?: string;
+  overview?: string;
+  poster_url?: string | null;
+  poster?: string | null;
+  rating?: number;
+  imdb_id?: string | null;
+  trailer_key?: string | null;
+  media_type?: "movie" | "tv";
+}
+
+export interface SaveMovieSentimentOptions {
+  movie?: SentimentMovieFallback;
+}
 
 export function saveMovieSentiment(
   movieId: string,
-  sentiment: MovieSentiment | null
+  sentiment: MovieSentiment | null,
+  options?: SaveMovieSentimentOptions
 ): Promise<void> {
-  const prev = inFlightSentimentByMovie.get(movieId) ?? Promise.resolve();
-  const next: Promise<void> = prev
-    .catch(() => {})
-    .then(async () => {
-      const res = await fetchWithUser(
-        `/api/swipe/${encodeURIComponent(movieId)}/sentiment`,
-        {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ sentiment }),
-        }
-      );
-      if (!res.ok) {
-        throw new Error(`Failed to save sentiment (${res.status})`);
+  return enqueueSwipeMutation(movieId, async (seq) => {
+    // Yield to any newer swipe or sentiment mutation already queued for this movie
+    if (getLatestSwipeMutationSeq(movieId) !== seq) {
+      return;
+    }
+
+    // If an immediately preceding Watched write failed and rolled back, do not send a doomed PATCH
+    const lastOutcome = getLastSwipeOutcome(movieId);
+    if (lastOutcome && lastOutcome.action === "Watched" && !lastOutcome.ok) {
+      throw new Error("Watched status did not finish saving");
+    }
+
+    const sendPatch = () =>
+      fetchWithUser(`/api/swipe/${encodeURIComponent(movieId)}/sentiment`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sentiment }),
+      });
+
+    let res = await sendPatch();
+
+    // Single bounded retry on transient 503 (e.g. Neon cold-start wake-up), only if still latest
+    if (res.status === 503 && getLatestSwipeMutationSeq(movieId) === seq) {
+      await new Promise((resolve) => setTimeout(resolve, 800));
+      if (getLatestSwipeMutationSeq(movieId) !== seq) {
+        return;
       }
+      res = await sendPatch();
+    }
+
+    // If the Watched row is missing (404) and no newer mutation superseded this update,
+    // upsert Watched + sentiment atomically via POST /api/swipe.
+    if (res.status === 404 && getLatestSwipeMutationSeq(movieId) === seq) {
+      const fallbackRes = await fetchWithUser("/api/swipe", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          movieId,
+          action: "Watched",
+          sentiment,
+          ...(options?.movie ? { movie: options.movie } : {}),
+        }),
+      });
+      if (!fallbackRes.ok) {
+        throw new Error(`Failed to save sentiment (${fallbackRes.status})`);
+      }
+      setLastSwipeOutcome(movieId, { action: "Watched", ok: true });
       window.dispatchEvent(new Event("watchit:swipes-updated"));
+      window.dispatchEvent(
+        new CustomEvent("watchit:swipe-saved", {
+          detail: { movieId, action: "Watched" },
+        })
+      );
       window.dispatchEvent(
         new CustomEvent("watchit:sentiment-updated", {
           detail: { movieId, sentiment },
         })
       );
-    })
-    .finally(() => {
-      if (inFlightSentimentByMovie.get(movieId) === next) {
-        inFlightSentimentByMovie.delete(movieId);
-      }
-    });
-  inFlightSentimentByMovie.set(movieId, next);
-  return next;
+      return;
+    }
+
+    if (!res.ok) {
+      throw new Error(`Failed to save sentiment (${res.status})`);
+    }
+
+    window.dispatchEvent(new Event("watchit:swipes-updated"));
+    window.dispatchEvent(
+      new CustomEvent("watchit:sentiment-updated", {
+        detail: { movieId, sentiment },
+      })
+    );
+  });
 }
 
 export function SentimentCornerBadge({
@@ -74,6 +143,7 @@ interface SentimentPickerProps {
   movieId: string;
   value: MovieSentiment | null;
   onChange: (next: MovieSentiment | null) => void;
+  movie?: SentimentMovieFallback;
   label?: string;
   compact?: boolean;
 }
@@ -82,18 +152,25 @@ export default function SentimentPicker({
   movieId,
   value,
   onChange,
+  movie,
   label = "Your Take",
   compact = false,
 }: SentimentPickerProps) {
   const labelId = useId();
+  const latestRequestByMovieRef = useRef<Map<string, number>>(new Map());
 
   const handleSelect = (option: MovieSentiment) => {
     const prevValue = value;
     const next = value === option ? null : option;
+    const requestId = (latestRequestByMovieRef.current.get(movieId) ?? 0) + 1;
+    latestRequestByMovieRef.current.set(movieId, requestId);
+
     onChange(next);
-    saveMovieSentiment(movieId, next).catch((err) => {
+    saveMovieSentiment(movieId, next, movie ? { movie } : undefined).catch((err) => {
       console.error("Failed to save sentiment:", err);
-      onChange(prevValue);
+      if (latestRequestByMovieRef.current.get(movieId) === requestId) {
+        onChange(prevValue);
+      }
     });
   };
 

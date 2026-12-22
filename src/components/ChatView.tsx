@@ -16,7 +16,7 @@ import {
 } from "lucide-react";
 import Markdown from "react-markdown";
 import { fetchWithUser } from "../lib/api";
-import { isTvMedia, getTmdbWebUrl } from "../lib/media";
+import { isTvMedia, getMediaType, getTmdbWebUrl } from "../lib/media";
 import WatchProviders from "./WatchProviders";
 import UserReviews from "./UserReviews";
 import SentimentPicker, { type MovieSentiment } from "./SentimentPicker";
@@ -1047,6 +1047,21 @@ export default function ChatView({
                         movieId={selectedMovie.id}
                         value={selectedMovie.sentiment ?? null}
                         onChange={(next) => handleMovieSentimentChange(selectedMovie.id, next)}
+                        movie={{
+                          id: selectedMovie.id,
+                          title: selectedMovie.title,
+                          year: selectedMovie.year,
+                          genre: selectedMovie.genre,
+                          genres: selectedMovie.genres,
+                          duration: resolvedDetailDuration,
+                          synopsis: resolvedDetailSynopsis,
+                          overview: resolvedDetailSynopsis,
+                          poster_url: selectedPosterSrc,
+                          rating: selectedMovie.rating,
+                          imdb_id: resolvedDetailImdbId,
+                          trailer_key: detailTrailerKey ?? selectedMovie.trailer_key ?? null,
+                          media_type: getMediaType(selectedMovie),
+                        }}
                       />
                     )}
                   </div>

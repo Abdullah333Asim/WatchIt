@@ -3,13 +3,21 @@ import { motion, useMotionValue, useTransform, useAnimation, AnimatePresence, La
 import { Star, X, RotateCcw, Play, SlidersHorizontal, Heart, Meh, ThumbsDown, Bookmark, Check, Info, Keyboard, ExternalLink, Film, Loader2 } from "lucide-react";
 import { onAuthStateChanged, type User } from "firebase/auth";
 import { extractDominantColor } from "../lib/color";
-import { fetchWithUser } from "../lib/api";
+import {
+  fetchWithUser,
+  enqueueSwipeMutation,
+  setLastSwipeOutcome,
+} from "../lib/api";
 import { auth } from "../lib/firebase";
-import { isTvMedia, getTmdbWebUrl, type MediaType } from "../lib/media";
+import { isTvMedia, getMediaType, getTmdbWebUrl, type MediaType } from "../lib/media";
 import { usePageMetaOverride } from "../hooks/usePageMeta";
 import WatchProviders from "./WatchProviders";
 import UserReviews from "./UserReviews";
-import type { MovieSentiment } from "./SentimentPicker";
+import {
+  saveMovieSentiment,
+  type MovieSentiment,
+  type SentimentMovieFallback,
+} from "./SentimentPicker";
 import SwipeFiltersModal, {
   SwipeFilters,
   DEFAULT_SWIPE_FILTERS,
@@ -79,7 +87,6 @@ let cachedFilters: SwipeFilters = { ...DEFAULT_SWIPE_FILTERS, genres: [] };
 let cachedFilterKey: string = getFiltersKey(DEFAULT_SWIPE_FILTERS, "movie");
 let cachedAuthKey: string | null = null;
 let cachedExhausted: boolean = false;
-const cachedInFlightSwipes = new Map<string, Promise<any>>();
 
 const areFiltersEqual = (a: SwipeFilters, b: SwipeFilters) =>
   a.decade === b.decade &&
@@ -146,9 +153,9 @@ export default function SwipeView({
     movieId: string;
     title: string;
     selected: MovieSentiment | null;
+    movie: SentimentMovieFallback;
   } | null>(null);
 
-  const inFlightSwipesRef = useRef<Map<string, Promise<any>>>(cachedInFlightSwipes);
   const controlsLegendRef = useRef<HTMLDivElement | null>(null);
   const mediaTypeRef = useRef<MediaType>(mediaType);
   const moviesRef = useRef<Movie[]>(movies);
@@ -650,20 +657,6 @@ export default function SwipeView({
     };
   }, [page, activeFilterKey, mediaType, authUserKey, authResolved, reloadNonce]);
 
-  const enqueueSwipeMutation = useCallback((movieId: string, task: () => Promise<any>) => {
-    const prev = inFlightSwipesRef.current.get(movieId) ?? Promise.resolve();
-    const next = prev
-      .catch(() => {})
-      .then(task)
-      .finally(() => {
-        if (inFlightSwipesRef.current.get(movieId) === next) {
-          inFlightSwipesRef.current.delete(movieId);
-        }
-      });
-    inFlightSwipesRef.current.set(movieId, next);
-    return next;
-  }, []);
-
   const showUndoToast = useCallback((title: string) => {
     if (undoToastTimerRef.current) {
       clearTimeout(undoToastTimerRef.current);
@@ -679,6 +672,21 @@ export default function SwipeView({
     const idx = currentIndexRef.current;
     const currentMovie = movies[idx];
     if (!currentMovie) return;
+
+    const movieFallback: SentimentMovieFallback = {
+      id: currentMovie.id,
+      title: currentMovie.title,
+      year: currentMovie.year,
+      genre: currentMovie.genre,
+      duration: currentMovie.duration,
+      synopsis: currentMovie.synopsis,
+      overview: currentMovie.synopsis,
+      poster_url: currentMovie.poster_url ?? null,
+      rating: currentMovie.rating,
+      imdb_id: currentMovie.imdb_id ?? null,
+      trailer_key: currentMovie.trailer_key ?? null,
+      media_type: getMediaType(currentMovie),
+    };
 
     const historyEntry: SwipeHistoryEntry = {
       movieId: currentMovie.id,
@@ -706,6 +714,7 @@ export default function SwipeView({
         movieId: currentMovie.id,
         title: currentMovie.title,
         selected: null,
+        movie: movieFallback,
       });
       sentimentTimerRef.current = setTimeout(() => {
         setSentimentPrompt(null);
@@ -715,21 +724,35 @@ export default function SwipeView({
       setSentimentPrompt(null);
     }
 
-    enqueueSwipeMutation(currentMovie.id, () =>
-      fetchWithUser('/api/swipe', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ movieId: currentMovie.id, action })
-      })
-        .then(res => {
-          if (res.ok) {
-            window.dispatchEvent(new CustomEvent('watchit:swipe-saved', { detail: { movieId: currentMovie.id, action } }));
-          }
-        })
-        .catch(err => {
-          console.error("Swipe request error:", err);
-        })
-    );
+    enqueueSwipeMutation(currentMovie.id, async () => {
+      const sendSwipe = () =>
+        fetchWithUser('/api/swipe', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            movieId: currentMovie.id,
+            action,
+            movie: movieFallback,
+          }),
+        });
+
+      try {
+        let res = await sendSwipe();
+        if (res.status === 503) {
+          await new Promise((resolve) => setTimeout(resolve, 800));
+          res = await sendSwipe();
+        }
+        setLastSwipeOutcome(currentMovie.id, { action, ok: res.ok });
+        if (res.ok) {
+          window.dispatchEvent(new CustomEvent('watchit:swipe-saved', { detail: { movieId: currentMovie.id, action } }));
+        } else {
+          console.error(`Swipe request failed (${res.status})`);
+        }
+      } catch (err) {
+        setLastSwipeOutcome(currentMovie.id, { action, ok: false });
+        console.error("Swipe request error:", err);
+      }
+    });
 
     const nextIdx = idx + 1;
     cachedCurrentIndex = nextIdx;
@@ -740,7 +763,7 @@ export default function SwipeView({
     if (movies.length - nextIdx <= 6 && !isFetchingRef.current && !cachedExhausted && !fetchError) {
       setPage(p => p + 1);
     }
-  }, [movies, enqueueSwipeMutation, fetchError]);
+  }, [movies, fetchError]);
 
   const handleUndo = useCallback(() => {
     if (isSwipingRef.current) return;
@@ -766,22 +789,32 @@ export default function SwipeView({
     setSentimentPrompt(null);
 
     // Await any in-flight POST for this movie before sending DELETE so DELETE can never overtake POST
-    enqueueSwipeMutation(lastEntry.movieId, () =>
-      fetchWithUser(`/api/swipe/${encodeURIComponent(lastEntry.movieId)}`, {
-        method: 'DELETE',
-      })
-        .then(res => {
-          if (res.ok) {
-            window.dispatchEvent(new CustomEvent('watchit:swipe-saved', { detail: { movieId: lastEntry.movieId, action: 'Undo' } }));
-          }
-        })
-        .catch(err => {
-          console.error("Undo swipe request error:", err);
-        })
-    );
-  }, [enqueueSwipeMutation, showUndoToast]);
+    enqueueSwipeMutation(lastEntry.movieId, async () => {
+      const sendUndo = () =>
+        fetchWithUser(`/api/swipe/${encodeURIComponent(lastEntry.movieId)}`, {
+          method: 'DELETE',
+        });
 
-  const handleQuickSentiment = useCallback((movieId: string, sentiment: MovieSentiment) => {
+      try {
+        let res = await sendUndo();
+        if (res.status === 503) {
+          await new Promise((resolve) => setTimeout(resolve, 800));
+          res = await sendUndo();
+        }
+        setLastSwipeOutcome(lastEntry.movieId, { action: null, ok: res.ok });
+        if (res.ok) {
+          window.dispatchEvent(new CustomEvent('watchit:swipe-saved', { detail: { movieId: lastEntry.movieId, action: 'Undo' } }));
+        } else {
+          console.error(`Undo swipe request failed (${res.status})`);
+        }
+      } catch (err) {
+        setLastSwipeOutcome(lastEntry.movieId, { action: null, ok: false });
+        console.error("Undo swipe request error:", err);
+      }
+    });
+  }, [showUndoToast]);
+
+  const handleQuickSentiment = useCallback((movieId: string, sentiment: MovieSentiment, movie?: SentimentMovieFallback) => {
     if (sentimentTimerRef.current) {
       clearTimeout(sentimentTimerRef.current);
     }
@@ -793,24 +826,11 @@ export default function SwipeView({
       sentimentTimerRef.current = null;
     }, 450);
 
-    // Chained after any in-flight POST /api/swipe for this movie so it can never race ahead of the insert
-    enqueueSwipeMutation(movieId, () =>
-      fetchWithUser(`/api/swipe/${encodeURIComponent(movieId)}/sentiment`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sentiment }),
-      })
-        .then(res => {
-          if (res.ok) {
-            window.dispatchEvent(new Event('watchit:swipes-updated'));
-            window.dispatchEvent(new CustomEvent('watchit:sentiment-updated', { detail: { movieId, sentiment } }));
-          }
-        })
-        .catch(err => {
-          console.error("Sentiment request error:", err);
-        })
-    );
-  }, [enqueueSwipeMutation]);
+    // Serialized through the shared per-movie queue so it can never race ahead of POST /api/swipe
+    saveMovieSentiment(movieId, sentiment, movie ? { movie } : undefined).catch((err) => {
+      console.error("Sentiment request error:", err);
+    });
+  }, []);
 
   const handleRewindComplete = useCallback((movieId: string) => {
     setRewindCard(prev => (prev && prev.movieId === movieId ? null : prev));
@@ -983,7 +1003,7 @@ export default function SwipeView({
                     <button
                       key={value}
                       type="button"
-                      onClick={() => handleQuickSentiment(sentimentPrompt.movieId, value)}
+                      onClick={() => handleQuickSentiment(sentimentPrompt.movieId, value, sentimentPrompt.movie)}
                       aria-label={label}
                       title={label}
                       aria-pressed={active}

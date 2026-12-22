@@ -114,23 +114,29 @@ if (sqlPortRaw && (!Number.isInteger(sqlPort) || sqlPort <= 0)) {
 }
 var sqlSsl = process.env.SQL_SSL === "true";
 var sqlSslRejectUnauthorized = process.env.SQL_SSL_REJECT_UNAUTHORIZED === "true";
+var poolOptions = {
+  ...sqlSsl ? { ssl: { rejectUnauthorized: sqlSslRejectUnauthorized } } : {},
+  max: 10,
+  connectionTimeoutMillis: 15e3,
+  idleTimeoutMillis: 2e4,
+  keepAlive: true,
+  keepAliveInitialDelayMillis: 1e4
+};
 var pool = new import_pg.default.Pool(
   sqlConnectionString ? {
     connectionString: sqlConnectionString,
-    ssl: sqlSsl ? { rejectUnauthorized: sqlSslRejectUnauthorized } : void 0,
-    connectionTimeoutMillis: 8e3
+    ...poolOptions
   } : {
     host: process.env.SQL_HOST,
     port: sqlPort,
     user: process.env.SQL_USER,
     password: process.env.SQL_PASSWORD,
     database: process.env.SQL_DB_NAME,
-    ssl: sqlSsl ? { rejectUnauthorized: sqlSslRejectUnauthorized } : void 0,
-    connectionTimeoutMillis: 8e3
+    ...poolOptions
   }
 );
 pool.on("error", (err) => {
-  console.error("Unexpected error on idle SQL pool client:", err);
+  console.error("Unexpected idle pg client error:", err.message);
 });
 var db = (0, import_node_postgres.drizzle)(pool, { schema: schema_exports });
 
@@ -280,74 +286,128 @@ var adminAuth = (0, import_auth.getAuth)();
 var import_drizzle_orm = require("drizzle-orm");
 var import_jsonwebtoken = __toESM(require("jsonwebtoken"));
 var JWT_SECRET = process.env.JWT_SECRET || "super-secret-guest-key";
+var MAX_SYNCED_USERS = 2e3;
+var syncedUserIds = /* @__PURE__ */ new Set();
+var inFlightUserSyncs = /* @__PURE__ */ new Map();
+function markUserSynced(uid) {
+  if (syncedUserIds.has(uid)) return;
+  if (syncedUserIds.size >= MAX_SYNCED_USERS) {
+    const oldest = syncedUserIds.values().next().value;
+    if (oldest !== void 0) {
+      syncedUserIds.delete(oldest);
+    }
+  }
+  syncedUserIds.add(uid);
+}
+function syncUserInDb(uid, isGuestToken, verifiedUser) {
+  const syncKey = `${isGuestToken ? "guest" : "firebase"}:${uid}`;
+  const existing = inFlightUserSyncs.get(syncKey);
+  if (existing) {
+    return existing;
+  }
+  const syncPromise = (async () => {
+    if (isGuestToken) {
+      const userExists = (await db.select({ id: users.id }).from(users).where((0, import_drizzle_orm.eq)(users.id, uid))).at(0);
+      return Boolean(userExists);
+    }
+    await db.insert(users).values({
+      id: uid,
+      name: verifiedUser.name || "Anonymous",
+      email: verifiedUser.email,
+      bio: "Cinephile",
+      avatarUrl: verifiedUser.picture || `https://api.dicebear.com/7.x/avataaars/svg?seed=${uid}`,
+      tasteDna: JSON.stringify({})
+    }).onConflictDoNothing();
+    return true;
+  })();
+  const tracked = syncPromise.finally(() => {
+    if (inFlightUserSyncs.get(syncKey) === tracked) {
+      inFlightUserSyncs.delete(syncKey);
+    }
+  });
+  inFlightUserSyncs.set(syncKey, tracked);
+  return tracked;
+}
 var requireAuth = async (req, res, next) => {
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith("Bearer ")) {
     return res.status(401).json({ error: "Unauthorized: Missing token" });
   }
-  const token = authHeader.split("Bearer ")[1];
+  const token = authHeader.slice("Bearer ".length).trim();
+  if (!token) {
+    return res.status(401).json({ error: "Unauthorized: Missing token" });
+  }
+  const decodedHeader = import_jsonwebtoken.default.decode(token, { complete: true });
+  const isGuestToken = decodedHeader?.header?.alg === "HS256";
+  let verifiedUser;
   try {
-    const decodedToken = await adminAuth.verifyIdToken(token);
-    req.user = decodedToken;
-    await db.insert(users).values({
-      id: decodedToken.uid,
-      name: decodedToken.name || "Anonymous",
-      email: decodedToken.email,
-      bio: "Cinephile",
-      avatarUrl: decodedToken.picture || `https://api.dicebear.com/7.x/avataaars/svg?seed=${decodedToken.uid}`,
-      tasteDna: JSON.stringify({})
-    }).onConflictDoNothing();
-    return next();
-  } catch (error) {
-    const decodedToken = import_jsonwebtoken.default.decode(token, { complete: true });
-    if (decodedToken?.header?.alg !== "HS256") {
-      console.error("Error verifying Firebase ID token:", error);
-      return res.status(401).json({ error: "Unauthorized: Invalid token" });
-    }
-    try {
+    if (isGuestToken) {
       const decodedGuest = import_jsonwebtoken.default.verify(token, JWT_SECRET, { algorithms: ["HS256"] });
-      const userExists = (await db.select().from(users).where((0, import_drizzle_orm.eq)(users.id, decodedGuest.uid))).at(0);
-      if (!userExists) {
+      if (!decodedGuest?.uid || typeof decodedGuest.uid !== "string") {
+        return res.status(401).json({ error: "Unauthorized: Invalid token" });
+      }
+      verifiedUser = decodedGuest;
+    } else {
+      verifiedUser = await adminAuth.verifyIdToken(token);
+    }
+  } catch (authError) {
+    console.error(
+      isGuestToken ? "Error verifying custom guest JWT:" : "Error verifying Firebase ID token:",
+      authError
+    );
+    return res.status(401).json({ error: "Unauthorized: Invalid token" });
+  }
+  req.user = verifiedUser;
+  const uid = verifiedUser.uid;
+  if (!syncedUserIds.has(uid)) {
+    try {
+      const userReady = await syncUserInDb(uid, isGuestToken, verifiedUser);
+      if (!userReady) {
         return res.status(401).json({ error: "Unauthorized: User not found" });
       }
-      req.user = decodedGuest;
-      return next();
-    } catch (jwtError) {
-      console.error("Error verifying Firebase ID token and custom JWT:", error, jwtError);
-      return res.status(401).json({ error: "Unauthorized: Invalid token" });
+      markUserSynced(uid);
+    } catch (dbError) {
+      console.error("Database error during authenticated user sync:", dbError);
+      return res.status(503).json({ error: "Database temporarily unavailable, please retry." });
     }
   }
+  return next();
 };
 var optionalAuth = async (req, _res, next) => {
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith("Bearer ")) {
     return next();
   }
-  const token = authHeader.split("Bearer ")[1]?.trim();
+  const token = authHeader.slice("Bearer ".length).trim();
   if (!token) {
     return next();
   }
-  try {
-    const decodedToken = await adminAuth.verifyIdToken(token);
-    req.user = decodedToken;
-    return next();
-  } catch {
-    const decodedHeader = import_jsonwebtoken.default.decode(token, { complete: true });
-    if (decodedHeader?.header?.alg !== "HS256") {
-      return next();
-    }
+  const decodedHeader = import_jsonwebtoken.default.decode(token, { complete: true });
+  const isGuestToken = decodedHeader?.header?.alg === "HS256";
+  if (!isGuestToken) {
     try {
-      const decodedGuest = import_jsonwebtoken.default.verify(token, JWT_SECRET, { algorithms: ["HS256"] });
-      if (decodedGuest?.uid) {
-        const userExists = (await db.select({ id: users.id }).from(users).where((0, import_drizzle_orm.eq)(users.id, decodedGuest.uid))).at(0);
-        if (userExists) {
-          req.user = decodedGuest;
-        }
-      }
+      const decodedToken = await adminAuth.verifyIdToken(token);
+      req.user = decodedToken;
     } catch {
     }
     return next();
   }
+  try {
+    const decodedGuest = import_jsonwebtoken.default.verify(token, JWT_SECRET, { algorithms: ["HS256"] });
+    if (decodedGuest?.uid && typeof decodedGuest.uid === "string") {
+      if (syncedUserIds.has(decodedGuest.uid)) {
+        req.user = decodedGuest;
+      } else {
+        const userExists = await syncUserInDb(decodedGuest.uid, true, decodedGuest);
+        if (userExists) {
+          markUserSynced(decodedGuest.uid);
+          req.user = decodedGuest;
+        }
+      }
+    }
+  } catch {
+  }
+  return next();
 };
 
 // server/tmdb.ts
@@ -1620,6 +1680,17 @@ function createApp() {
     }
   });
   const VALID_SENTIMENTS = /* @__PURE__ */ new Set(["loved", "meh", "disliked"]);
+  const isTransientDbError = (error) => {
+    const err = error;
+    const code = err?.code || err?.cause?.code || "";
+    const message = `${err?.message || ""} ${err?.cause?.message || ""}`;
+    if (code === "ETIMEDOUT" || code === "ECONNRESET" || code === "ECONNREFUSED" || code === "EPIPE" || code === "57P01" || code === "57P02" || code === "57P03" || code.startsWith("08")) {
+      return true;
+    }
+    return /timeout exceeded when trying to connect|connection terminated|connect ETIMEDOUT|Client has encountered a connection error|socket hang up/i.test(
+      message
+    );
+  };
   const normalizeSwipeAction = (action) => {
     if (action === "Watched") return "Watched";
     if (action === "Watchlist") return "Watchlist";
@@ -1731,17 +1802,26 @@ function createApp() {
       return res.json({ success: true });
     } catch (insertError) {
       console.error("Swipe Save Failed (Insert/Upsert):", insertError);
+      if (isTransientDbError(insertError)) {
+        return res.status(503).json({ error: "Database temporarily unavailable, please retry." });
+      }
       try {
         await db.update(swipes).set({ action, sentiment: sentimentSet, timestamp: /* @__PURE__ */ new Date() }).where((0, import_drizzle_orm3.and)((0, import_drizzle_orm3.eq)(swipes.userId, userId), (0, import_drizzle_orm3.eq)(swipes.movieId, normalizedMovieId)));
         await db.execute(import_drizzle_orm3.sql`
           INSERT INTO swipes (user_id, movie_id, action, sentiment, timestamp)
           VALUES (${userId}, ${normalizedMovieId}, ${action}, ${insertSentiment}, NOW())
           ON CONFLICT (user_id, movie_id) DO UPDATE
-          SET action = ${action}, timestamp = NOW()
+          SET
+            action = ${action},
+            sentiment = ${action !== "Watched" ? null : parsedSentiment.provided ? parsedSentiment.value : import_drizzle_orm3.sql`CASE WHEN swipes.action = 'Watched' THEN swipes.sentiment ELSE NULL END`},
+            timestamp = NOW()
         `);
         return res.json({ success: true });
       } catch (fallbackError) {
         console.error("Swipe Save Failed:", fallbackError);
+        if (isTransientDbError(fallbackError)) {
+          return res.status(503).json({ error: "Database temporarily unavailable, please retry." });
+        }
         return res.status(500).json({ error: "Internal server error" });
       }
     }
@@ -1754,6 +1834,9 @@ function createApp() {
       res.json({ success: true });
     } catch (error) {
       console.error("Delete swipe error", error);
+      if (isTransientDbError(error)) {
+        return res.status(503).json({ error: "Database temporarily unavailable, please retry." });
+      }
       res.status(500).json({ error: "Internal server error" });
     }
   });
@@ -1772,6 +1855,9 @@ function createApp() {
       res.json({ success: true });
     } catch (error) {
       console.error("Put swipe error", error);
+      if (isTransientDbError(error)) {
+        return res.status(503).json({ error: "Database temporarily unavailable, please retry." });
+      }
       res.status(500).json({ error: "Internal server error" });
     }
   });
@@ -1785,6 +1871,8 @@ function createApp() {
     if (!parsed.provided || !parsed.valid) {
       return res.status(400).json({ error: "sentiment must be 'loved', 'meh', 'disliked', or null" });
     }
+    const ensureWatched = req.body?.ensureWatched === true;
+    const movieFallback = req.body?.movie;
     try {
       const updated = await db.update(swipes).set({ sentiment: parsed.value }).where(
         (0, import_drizzle_orm3.and)(
@@ -1793,12 +1881,44 @@ function createApp() {
           (0, import_drizzle_orm3.eq)(swipes.action, "Watched")
         )
       ).returning({ movieId: swipes.movieId, sentiment: swipes.sentiment });
-      if (updated.length === 0) {
-        return res.status(404).json({ error: "Watched movie entry not found" });
+      if (updated.length > 0) {
+        return res.json({
+          success: true,
+          movieId: normalizedMovieId,
+          sentiment: normalizeStoredSentiment(updated[0].sentiment)
+        });
       }
-      return res.json({ success: true, movieId: normalizedMovieId, sentiment: parsed.value });
+      if (ensureWatched) {
+        const movieReady = await ensureMovieInDb(normalizedMovieId, movieFallback);
+        if (!movieReady) {
+          return res.status(404).json({ error: "Movie metadata not found" });
+        }
+        await db.insert(swipes).values({
+          userId,
+          movieId: normalizedMovieId,
+          action: "Watched",
+          sentiment: parsed.value,
+          timestamp: /* @__PURE__ */ new Date()
+        }).onConflictDoUpdate({
+          target: [swipes.userId, swipes.movieId],
+          set: {
+            action: "Watched",
+            sentiment: parsed.value,
+            timestamp: /* @__PURE__ */ new Date()
+          }
+        });
+        return res.json({
+          success: true,
+          movieId: normalizedMovieId,
+          sentiment: parsed.value
+        });
+      }
+      return res.status(404).json({ error: "Watched movie entry not found" });
     } catch (error) {
       console.error("Patch sentiment error", error);
+      if (isTransientDbError(error)) {
+        return res.status(503).json({ error: "Database temporarily unavailable, please retry." });
+      }
       return res.status(500).json({ error: "Internal server error" });
     }
   });
@@ -1874,6 +1994,9 @@ function createApp() {
       });
     } catch (error) {
       console.error("Get profile error", error);
+      if (isTransientDbError(error)) {
+        return res.status(503).json({ error: "Database temporarily unavailable, please retry." });
+      }
       res.status(500).json({ error: "Internal server error" });
     }
   });
