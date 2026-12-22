@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useCallback } from "react";
+import { useState, useEffect, useRef, useCallback, memo } from "react";
 import { motion, useMotionValue, useTransform, useAnimation, AnimatePresence, LayoutGroup, useReducedMotion } from "motion/react";
 import { Star, X, RotateCcw, Play, SlidersHorizontal, Heart, Meh, ThumbsDown, Bookmark, Check, Info, Keyboard, ExternalLink, Film, Loader2 } from "lucide-react";
 import { onAuthStateChanged, type User } from "firebase/auth";
@@ -41,6 +41,15 @@ interface SwipeHistoryEntry {
 }
 
 const MAX_UNDO_HISTORY = 15;
+const SWIPE_EXIT_EASE = [0.22, 1, 0.36, 1] as const;
+
+const getMobilePosterUrl = (url?: string | null): string | undefined => {
+  if (!url) return undefined;
+  return url.replace(
+    /^(https?:\/\/image\.tmdb\.org\/t\/p\/)(?:original|w780|w1280)(\/)/i,
+    "$1w500$2"
+  );
+};
 
 const getFiltersKey = (filters: SwipeFilters, mediaType: MediaType): string =>
   JSON.stringify({
@@ -153,6 +162,7 @@ export default function SwipeView({
   const abortControllerRef = useRef<AbortController | null>(null);
   const isFetchingRef = useRef<boolean>(false);
   const lastFetchedPageRef = useRef<number>(hasInitialCache ? cachedLastFetchedPage : 0);
+  const preloadedPostersRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     const syncAuth = (user: User | null) => {
@@ -319,10 +329,10 @@ export default function SwipeView({
     return () => window.removeEventListener('popstate', handlePopState);
   }, []);
 
-  const handleSelectMovie = (m: Movie) => {
+  const handleSelectMovie = useCallback((m: Movie) => {
     setSelectedMovie(m);
     window.history.pushState({ ...window.history.state, movieModal: true }, '');
-  };
+  }, []);
 
   const handleCloseMovie = () => {
     if (window.history.state?.movieModal) {
@@ -837,12 +847,32 @@ export default function SwipeView({
     return () => window.removeEventListener('keydown', handleUndoKeyDown);
   }, [selectedMovie, activeTrailerKey, isFilterOpen, isSearchOpen, handleUndo]);
 
-  const stackMovies = movies.slice(currentIndex, currentIndex + 3);
+  // Render at most top 2 cards (current + next) to minimize mobile GPU compositing
+  const stackMovies = movies.slice(currentIndex, currentIndex + 2);
   const topMovie = stackMovies[0] ?? null;
+  const topMoviePosterUrl = getMobilePosterUrl(topMovie?.poster_url);
   const canUndo = swipeHistory.length > 0;
   const activeFilterCount = countActiveSwipeFilters(activeFilters, mediaType);
   const hasActiveFilters = activeFilterCount > 0;
   const mediaLabelPlural = mediaType === "tv" ? "TV shows" : "movies";
+
+  // Preload next 2 poster images at w500 resolution so upcoming cards mount without texture stalls
+  useEffect(() => {
+    const upcoming = movies.slice(currentIndex + 1, currentIndex + 3);
+    if (preloadedPostersRef.current.size > 60) {
+      preloadedPostersRef.current.clear();
+    }
+    for (const item of upcoming) {
+      const url = getMobilePosterUrl(item?.poster_url);
+      if (!url || preloadedPostersRef.current.has(url)) continue;
+      preloadedPostersRef.current.add(url);
+      const img = new Image();
+      img.decoding = "async";
+      img.referrerPolicy = "no-referrer";
+      img.src = url;
+      img.decode?.().catch(() => {});
+    }
+  }, [movies, currentIndex]);
 
   const triggerQuickActionSwipe = useCallback(
     (action: SwipeAction) => {
@@ -875,27 +905,30 @@ export default function SwipeView({
     <div className="relative max-w-md mx-auto px-6 pt-2 h-[calc(100dvh-160px-env(safe-area-inset-top)-env(safe-area-inset-bottom))] md:h-[calc(100dvh-168px)] flex flex-col justify-between overflow-visible">
       <h1 className="sr-only">Swipe & Discover AI Movie Recommendations</h1>
 
-      {/* Adaptive Ambient Blurred Poster Backdrop */}
+      {/* Adaptive Ambient Backdrop: lightweight static radial gradient on mobile, GPU-composited pre-scaled blur on desktop */}
       <div
         aria-hidden="true"
         className="pointer-events-none select-none fixed inset-0 overflow-hidden -z-10"
       >
-        <AnimatePresence mode="sync">
-          {!isLoadingDeck && !isErrorDeck && !isEmptyDeck && topMovie?.poster_url && (
-            <motion.img
-              key={topMovie.id}
-              src={topMovie.poster_url}
-              alt=""
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 0.2 }}
-              exit={{ opacity: 0 }}
-              transition={{ duration: prefersReducedMotion ? 0.01 : 0.5, ease: "easeOut" }}
-              referrerPolicy="no-referrer"
-              className="absolute inset-0 w-full h-full object-cover blur-[90px] scale-125"
-            />
-          )}
-        </AnimatePresence>
-        <div className="absolute inset-0 bg-[radial-gradient(ellipse_at_50%_40%,transparent_18%,#0c0b0b_82%)]" />
+        <div className="hidden md:block absolute inset-0 overflow-hidden">
+          <AnimatePresence mode="sync">
+            {!isLoadingDeck && !isErrorDeck && !isEmptyDeck && topMovie?.id && topMoviePosterUrl && (
+              <motion.img
+                key={topMovie.id}
+                src={topMoviePosterUrl}
+                alt=""
+                decoding="async"
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 0.22 }}
+                exit={{ opacity: 0 }}
+                transition={{ duration: prefersReducedMotion ? 0.01 : 0.45, ease: "easeOut" }}
+                referrerPolicy="no-referrer"
+                className="absolute top-1/4 left-1/4 w-1/2 h-1/2 object-cover blur-3xl scale-[2.4] transform-gpu"
+              />
+            )}
+          </AnimatePresence>
+        </div>
+        <div className="absolute inset-0 bg-[radial-gradient(ellipse_at_50%_38%,rgba(255,255,255,0.055)_0%,rgba(12,11,11,0.92)_62%,#0c0b0b_100%)] md:bg-[radial-gradient(ellipse_at_50%_40%,transparent_18%,#0c0b0b_82%)]" />
       </div>
 
       {/* Rewind Micro-Toast */}
@@ -912,7 +945,7 @@ export default function SwipeView({
             transition={{ duration: 0.2 }}
             className="fixed top-[calc(4.25rem+env(safe-area-inset-top))] left-1/2 -translate-x-1/2 z-[70] pointer-events-none max-w-[88vw]"
           >
-            <div className="bg-[#161616]/90 backdrop-blur-xl border border-white/15 text-white/90 text-xs font-medium px-3.5 py-1.5 rounded-full shadow-2xl flex items-center gap-2">
+            <div className="bg-[#161616]/95 md:bg-[#161616]/90 md:backdrop-blur-xl border border-white/15 text-white/90 text-xs font-medium px-3.5 py-1.5 rounded-full shadow-lg md:shadow-2xl flex items-center gap-2">
               <RotateCcw className="w-3.5 h-3.5 text-yellow-400 shrink-0" aria-hidden="true" />
               <span className="truncate">Rewound · {undoToast.title}</span>
             </div>
@@ -934,7 +967,7 @@ export default function SwipeView({
             <div
               role="group"
               aria-label={`Rate ${sentimentPrompt.title}`}
-              className="pointer-events-auto bg-[#141313]/95 backdrop-blur-xl border border-white/15 rounded-full pl-3.5 pr-1.5 py-1.5 shadow-2xl flex items-center gap-2.5"
+              className="pointer-events-auto bg-[#141313]/95 md:backdrop-blur-xl border border-white/15 rounded-full pl-3.5 pr-1.5 py-1.5 shadow-lg md:shadow-2xl flex items-center gap-2.5"
             >
               <span className="text-xs font-medium text-white/80 truncate max-w-[145px] sm:max-w-[195px]">
                 {sentimentPrompt.title}
@@ -1058,10 +1091,10 @@ export default function SwipeView({
           onClick={() => setIsFilterOpen(true)}
           aria-label={hasActiveFilters ? `Filters (${activeFilterCount} active)` : "Open swipe filters"}
           title={hasActiveFilters ? `Filters (${activeFilterCount} active)` : "Filter swipe deck"}
-          className={`relative w-10 h-10 sm:w-11 sm:h-11 rounded-full backdrop-blur-md flex items-center justify-center shadow-lg transition-all shrink-0 cursor-pointer active:scale-95 focus-visible:outline-2 focus-visible:outline-white/70 focus-visible:outline-offset-2 border ${
+          className={`relative w-10 h-10 sm:w-11 sm:h-11 rounded-full md:backdrop-blur-md flex items-center justify-center shadow-lg transition-all shrink-0 cursor-pointer active:scale-95 focus-visible:outline-2 focus-visible:outline-white/70 focus-visible:outline-offset-2 border ${
             hasActiveFilters
-              ? "bg-white/15 hover:bg-white/20 border-white/25 text-white"
-              : "bg-white/5 hover:bg-white/15 border-white/10 text-white/85 hover:text-white"
+              ? "bg-[#222121] md:bg-white/15 hover:bg-white/20 border-white/25 text-white"
+              : "bg-[#171616] md:bg-white/5 hover:bg-white/15 border-white/10 text-white/85 hover:text-white"
           }`}
         >
           <SlidersHorizontal className="w-4 h-4 sm:w-[18px] sm:h-[18px]" aria-hidden="true" />
@@ -1079,7 +1112,7 @@ export default function SwipeView({
           <div
             role="group"
             aria-label="Deck media type"
-            className="inline-flex items-center bg-white/[0.05] p-1 rounded-full border border-white/10 backdrop-blur-md"
+            className="inline-flex items-center bg-[#171616] md:bg-white/[0.05] p-1 rounded-full border border-white/10 md:backdrop-blur-md"
           >
             {([
               { value: "movie" as const, label: "Movies" },
@@ -1123,7 +1156,7 @@ export default function SwipeView({
           disabled={!canUndo}
           aria-label={canUndo ? "Undo last swipe" : "No swipes to undo"}
           title={canUndo ? "Undo last swipe (Z)" : "No swipes to undo"}
-          className={`w-10 h-10 sm:w-11 sm:h-11 rounded-full bg-white/5 hover:bg-white/15 border border-white/10 backdrop-blur-md text-white/85 hover:text-white flex items-center justify-center shadow-lg transition-all shrink-0 focus-visible:outline-2 focus-visible:outline-white/70 focus-visible:outline-offset-2 ${
+          className={`w-10 h-10 sm:w-11 sm:h-11 rounded-full bg-[#171616] md:bg-white/5 hover:bg-white/15 border border-white/10 md:backdrop-blur-md text-white/85 hover:text-white flex items-center justify-center shadow-lg transition-all shrink-0 focus-visible:outline-2 focus-visible:outline-white/70 focus-visible:outline-offset-2 ${
             canUndo
               ? "cursor-pointer active:scale-95"
               : "opacity-30 pointer-events-none"
@@ -1231,7 +1264,7 @@ export default function SwipeView({
         </div>
       ) : (
         <>
-          {/* 3-Card Stack Container with strictly defined flex bounds */}
+          {/* 2-Card Stack Container with strictly defined flex bounds */}
           <div className="relative z-10 w-full flex-1 min-h-0 max-h-[540px] flex items-center justify-center perspective-1000 my-auto overflow-visible">
             {stackMovies.slice().reverse().map((m, revIdx) => {
               const stackIndex = stackMovies.length - 1 - revIdx;
@@ -1244,7 +1277,7 @@ export default function SwipeView({
                   stackIndex={stackIndex}
                   onSwipe={handleSwipe} 
                   onColorExtracted={onColorExtracted}
-                  onClick={() => handleSelectMovie(m)}
+                  onSelectMovie={handleSelectMovie}
                   isActive={!selectedMovie && !isFilterOpen && !isSearchOpen}
                   rewindFromAction={isRewoundCard ? rewindCard.action : null}
                   externalSwipeAction={isPendingCard ? pendingSwipe.action : null}
@@ -1266,7 +1299,7 @@ export default function SwipeView({
               onClick={() => triggerQuickActionSwipe("Pass")}
               aria-label="Not Watched"
               title="Not Watched"
-              className="w-11 h-11 rounded-full bg-white/[0.05] hover:bg-white/15 border border-white/10 backdrop-blur-md text-white/75 hover:text-white flex items-center justify-center transition-all cursor-pointer active:scale-95 focus-visible:outline-2 focus-visible:outline-white/70 focus-visible:outline-offset-2"
+              className="w-11 h-11 rounded-full bg-[#171616] md:bg-white/[0.05] hover:bg-white/15 border border-white/10 md:backdrop-blur-md text-white/75 hover:text-white flex items-center justify-center transition-all cursor-pointer active:scale-95 focus-visible:outline-2 focus-visible:outline-white/70 focus-visible:outline-offset-2"
             >
               <X className="w-[18px] h-[18px]" aria-hidden="true" />
             </button>
@@ -1275,7 +1308,7 @@ export default function SwipeView({
               onClick={() => triggerQuickActionSwipe("Watchlist")}
               aria-label="Add to Watchlist"
               title="Watchlist"
-              className="w-11 h-11 rounded-full bg-white/[0.05] hover:bg-white/15 border border-white/10 backdrop-blur-md text-white/75 hover:text-white flex items-center justify-center transition-all cursor-pointer active:scale-95 focus-visible:outline-2 focus-visible:outline-white/70 focus-visible:outline-offset-2"
+              className="w-11 h-11 rounded-full bg-[#171616] md:bg-white/[0.05] hover:bg-white/15 border border-white/10 md:backdrop-blur-md text-white/75 hover:text-white flex items-center justify-center transition-all cursor-pointer active:scale-95 focus-visible:outline-2 focus-visible:outline-white/70 focus-visible:outline-offset-2"
             >
               <Bookmark className="w-[18px] h-[18px]" aria-hidden="true" />
             </button>
@@ -1284,7 +1317,7 @@ export default function SwipeView({
               onClick={() => triggerQuickActionSwipe("Watched")}
               aria-label="Mark as Watched"
               title="Watched"
-              className="w-11 h-11 rounded-full bg-white/[0.05] hover:bg-white/15 border border-white/10 backdrop-blur-md text-white/75 hover:text-white flex items-center justify-center transition-all cursor-pointer active:scale-95 focus-visible:outline-2 focus-visible:outline-white/70 focus-visible:outline-offset-2"
+              className="w-11 h-11 rounded-full bg-[#171616] md:bg-white/[0.05] hover:bg-white/15 border border-white/10 md:backdrop-blur-md text-white/75 hover:text-white flex items-center justify-center transition-all cursor-pointer active:scale-95 focus-visible:outline-2 focus-visible:outline-white/70 focus-visible:outline-offset-2"
             >
               <Check className="w-[18px] h-[18px]" aria-hidden="true" />
             </button>
@@ -1293,7 +1326,7 @@ export default function SwipeView({
               onClick={() => topMovie && handleSelectMovie(topMovie)}
               aria-label="Inspect Details"
               title="Details"
-              className="w-11 h-11 rounded-full bg-white/[0.05] hover:bg-white/15 border border-white/10 backdrop-blur-md text-white/75 hover:text-white flex items-center justify-center transition-all cursor-pointer active:scale-95 focus-visible:outline-2 focus-visible:outline-white/70 focus-visible:outline-offset-2"
+              className="w-11 h-11 rounded-full bg-[#171616] md:bg-white/[0.05] hover:bg-white/15 border border-white/10 md:backdrop-blur-md text-white/75 hover:text-white flex items-center justify-center transition-all cursor-pointer active:scale-95 focus-visible:outline-2 focus-visible:outline-white/70 focus-visible:outline-offset-2"
             >
               <Info className="w-[18px] h-[18px]" aria-hidden="true" />
             </button>
@@ -1355,7 +1388,8 @@ export default function SwipeView({
                     <div className="w-24 sm:w-28 aspect-[2/3] rounded-[12px] overflow-hidden bg-white/[0.04] ring-1 ring-white/10 shrink-0 flex items-center justify-center shadow-lg">
                       {selectedMovie.poster_url ? (
                         <img
-                          src={selectedMovie.poster_url}
+                          src={getMobilePosterUrl(selectedMovie.poster_url)}
+                          decoding="async"
                           className="w-full h-full object-cover"
                           alt={`Poster for ${selectedMovie.title}`}
                         />
@@ -1555,12 +1589,12 @@ export default function SwipeView({
   );
 }
 
-function Card({ 
+const Card = memo(function Card({ 
   movie, 
   stackIndex, 
   onSwipe, 
   onColorExtracted, 
-  onClick, 
+  onSelectMovie, 
   isActive = true,
   rewindFromAction = null,
   externalSwipeAction = null,
@@ -1571,7 +1605,7 @@ function Card({
   stackIndex: number; 
   onSwipe: (action: SwipeAction) => void; 
   onColorExtracted: (color: string) => void; 
-  onClick?: () => void; 
+  onSelectMovie?: (movie: Movie) => void; 
   isActive?: boolean;
   rewindFromAction?: SwipeAction | null;
   externalSwipeAction?: SwipeAction | null;
@@ -1581,13 +1615,14 @@ function Card({
   const prefersReducedMotion = useReducedMotion();
   const isTop = stackIndex === 0;
   const canInteract = isTop && isActive;
+  const posterSrc = getMobilePosterUrl(movie.poster_url);
 
-  // Drag and swipe motion values (active on top card)
+  // Pure compositor-only MotionValues (zero setState during drag)
   const x = useMotionValue(0);
   const y = useMotionValue(0);
-  const rotate = useTransform(x, [-200, 200], [-30, 30]);
-  const dragOpacity = useTransform(x, [-200, -150, 0, 150, 200], [0, 1, 1, 1, 0]);
-  const dragScale = useTransform(x, [-200, 0, 200], [0.8, 1, 0.8]);
+  const rotate = useTransform(x, [-220, 220], [-20, 20]);
+  const dragOpacity = useTransform(x, [-360, -180, 0, 180, 360], [0, 1, 1, 1, 0]);
+  const dragScale = useTransform(x, [-260, 0, 260], [0.92, 1, 0.92]);
   
   const likeOpacity = useTransform(x, [35, 95], [0, 1]);
   const passOpacity = useTransform(x, [-95, -35], [1, 0]);
@@ -1630,25 +1665,25 @@ function Card({
         case 'w':
         case 'W':
           action = 'Watchlist';
-          targetY = -1000;
+          targetY = -850;
           break;
         case 'ArrowDown':
         case 's':
         case 'S':
           action = 'Not Interested';
-          targetY = 1000;
+          targetY = 850;
           break;
         case 'ArrowLeft':
         case 'a':
         case 'A':
           action = 'Pass';
-          targetX = -1000;
+          targetX = -650;
           break;
         case 'ArrowRight':
         case 'd':
         case 'D':
           action = 'Watched';
-          targetX = 1000;
+          targetX = 650;
           break;
         default:
           return;
@@ -1657,29 +1692,42 @@ function Card({
       e.preventDefault();
       isDragging.current = true;
       onSwipeStateChange?.(true);
-      await controls.start({ x: targetX, y: targetY, transition: { duration: 0.3 } });
+      await controls.start({
+        x: targetX,
+        y: targetY,
+        transition: prefersReducedMotion
+          ? { duration: 0.01 }
+          : { duration: 0.22, ease: SWIPE_EXIT_EASE },
+      });
+      isDragging.current = false;
       onSwipeStateChange?.(false);
       onSwipe(action);
     };
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [canInteract, onSwipe, controls, onSwipeStateChange]);
+  }, [canInteract, onSwipe, controls, onSwipeStateChange, prefersReducedMotion]);
 
   useEffect(() => {
     if (!canInteract || !externalSwipeAction || isDragging.current) return;
     let targetX = 0;
     let targetY = 0;
-    if (externalSwipeAction === 'Watchlist') targetY = -1000;
-    else if (externalSwipeAction === 'Not Interested') targetY = 1000;
-    else if (externalSwipeAction === 'Pass') targetX = -1000;
-    else if (externalSwipeAction === 'Watched') targetX = 1000;
+    if (externalSwipeAction === 'Watchlist') targetY = -850;
+    else if (externalSwipeAction === 'Not Interested') targetY = 850;
+    else if (externalSwipeAction === 'Pass') targetX = -650;
+    else if (externalSwipeAction === 'Watched') targetX = 650;
 
     isDragging.current = true;
     onSwipeStateChange?.(true);
     let cancelled = false;
     controls
-      .start({ x: targetX, y: targetY, transition: { duration: 0.28 } })
+      .start({
+        x: targetX,
+        y: targetY,
+        transition: prefersReducedMotion
+          ? { duration: 0.01 }
+          : { duration: 0.22, ease: SWIPE_EXIT_EASE },
+      })
       .then(() => {
         if (cancelled) return;
         isDragging.current = false;
@@ -1689,52 +1737,70 @@ function Card({
     return () => {
       cancelled = true;
     };
-  }, [canInteract, externalSwipeAction, controls, onSwipe, onSwipeStateChange]);
+  }, [canInteract, externalSwipeAction, controls, onSwipe, onSwipeStateChange, prefersReducedMotion]);
 
   useEffect(() => {
     if (isTop && imgRef.current) {
       extractDominantColor(imgRef.current).then(onColorExtracted);
     }
-  }, [movie.poster_url, isTop, onColorExtracted]);
+  }, [posterSrc, isTop, onColorExtracted]);
 
   const handleDragEnd = async (_: any, info: any) => {
     let swipedAction: SwipeAction | null = null;
     let target: { x?: number; y?: number } | null = null;
 
-    if (info.offset.x > 75) {
-      swipedAction = 'Watched';
-      target = { x: 1000 };
-    } else if (info.offset.x < -75) {
-      swipedAction = 'Pass';
-      target = { x: -1000 };
-    } else if (info.offset.y < -75) {
-      swipedAction = 'Watchlist';
-      target = { y: -1000 };
-    } else if (info.offset.y > 75) {
-      swipedAction = 'Not Interested';
-      target = { y: 1000 };
+    const absX = Math.abs(info.offset.x);
+    const absY = Math.abs(info.offset.y);
+
+    if (absX >= absY) {
+      if (info.offset.x > 75 || (info.offset.x > 35 && info.velocity.x > 450)) {
+        swipedAction = 'Watched';
+        target = { x: 650 };
+      } else if (info.offset.x < -75 || (info.offset.x < -35 && info.velocity.x < -450)) {
+        swipedAction = 'Pass';
+        target = { x: -650 };
+      }
+    } else {
+      if (info.offset.y < -75 || (info.offset.y < -35 && info.velocity.y < -450)) {
+        swipedAction = 'Watchlist';
+        target = { y: -850 };
+      } else if (info.offset.y > 75 || (info.offset.y > 35 && info.velocity.y > 450)) {
+        swipedAction = 'Not Interested';
+        target = { y: 850 };
+      }
     }
 
     if (swipedAction && target) {
-      await controls.start({ ...target, transition: { duration: 0.3 } });
+      await controls.start({
+        ...target,
+        transition: prefersReducedMotion
+          ? { duration: 0.01 }
+          : { duration: 0.22, ease: SWIPE_EXIT_EASE },
+      });
       isDragging.current = false;
       onSwipeStateChange?.(false);
       onSwipe(swipedAction);
     } else {
       setTimeout(() => {
         isDragging.current = false;
-      }, 100);
+      }, 90);
       onSwipeStateChange?.(false);
-      controls.start({ x: 0, y: 0, transition: { type: "spring", stiffness: 300, damping: 20 } });
+      controls.start({
+        x: 0,
+        y: 0,
+        transition: prefersReducedMotion
+          ? { duration: 0.01 }
+          : { type: "spring", stiffness: 380, damping: 28 },
+      });
     }
   };
 
-  // "Messy deck" stacking: alternating rotation & x-offset for depth
-  const targetScale = stackIndex === 0 ? 1 : stackIndex === 1 ? 0.96 : 0.92;
-  const targetX = stackIndex === 0 ? 0 : stackIndex === 1 ? -12 : 12;
-  const targetY = stackIndex === 0 ? 0 : stackIndex === 1 ? 2 : -2;
-  const targetRotate = stackIndex === 0 ? 0 : stackIndex === 1 ? -4 : 3;
-  const targetOpacity = stackIndex === 2 ? 0.75 : stackIndex === 1 ? 0.9 : 1;
+  // Subtle 2-card depth offset for the card behind the active card
+  const targetScale = stackIndex === 0 ? 1 : 0.96;
+  const targetX = stackIndex === 0 ? 0 : -12;
+  const targetY = stackIndex === 0 ? 0 : 2;
+  const targetRotate = stackIndex === 0 ? 0 : -4;
+  const targetOpacity = stackIndex === 0 ? 1 : 0.9;
 
   // Reverse fly-in initial offset only for the specific card being rewound
   const rewindInitial = (() => {
@@ -1779,12 +1845,16 @@ function Card({
         rotate: targetRotate,
         opacity: targetOpacity
       }}
-      transition={{
-        type: "spring",
-        stiffness: 320,
-        damping: 26,
-        mass: 0.8
-      }}
+      transition={
+        prefersReducedMotion
+          ? { duration: 0.01 }
+          : {
+              type: "spring",
+              stiffness: 340,
+              damping: 28,
+              mass: 0.8
+            }
+      }
       onAnimationComplete={() => {
         if (rewindFromAction) {
           onRewindComplete?.(movie.id);
@@ -1793,8 +1863,7 @@ function Card({
     >
       <motion.div
         drag={canInteract}
-        dragConstraints={{ left: 0, right: 0, top: 0, bottom: 0 }}
-        dragElastic={0.8}
+        dragMomentum={false}
         onDragStart={() => {
           if (canInteract) {
             isDragging.current = true;
@@ -1804,44 +1873,51 @@ function Card({
         onDragEnd={handleDragEnd}
         onClick={() => {
           if (canInteract && !isDragging.current) {
-            onClick?.();
+            onSelectMovie?.(movie);
           }
         }}
         animate={controls}
-        style={isTop ? { x, y, rotate, opacity: dragOpacity, scale: dragScale } : undefined}
-        className={`relative w-full h-full rounded-2xl overflow-hidden shadow-2xl border border-white/10 bg-[#141313] will-change-transform ${
-          isTop ? 'cursor-grab active:cursor-grabbing touch-none z-10' : 'cursor-default pointer-events-none'
+        style={
+          isTop
+            ? { x, y, rotate, opacity: dragOpacity, scale: dragScale, willChange: "transform" }
+            : undefined
+        }
+        className={`relative w-full h-full rounded-2xl overflow-hidden shadow-lg md:shadow-2xl border border-white/10 bg-[#141313] select-none ${
+          isTop ? 'will-change-transform cursor-grab active:cursor-grabbing touch-none z-10' : 'cursor-default pointer-events-none'
         }`}
       >
         <img 
           ref={imgRef}
-          src={movie.poster_url || undefined} 
-          className="absolute inset-0 w-full h-full object-cover" 
+          src={posterSrc} 
+          draggable={false}
+          decoding="async"
+          fetchPriority={isTop ? "high" : "low"}
+          className="absolute inset-0 w-full h-full object-cover pointer-events-none select-none" 
           alt={movie.title ? `Poster for ${movie.title}` : "Movie poster"} 
           referrerPolicy="no-referrer"
         />
         
         {/* Vibe Overlays */}
-        <div className="absolute inset-0 bg-[radial-gradient(ellipse_at_center,transparent_0%,rgba(0,0,0,0.5)_100%)]" />
-        <div className="absolute inset-0 bg-gradient-to-t from-[#141313] via-transparent to-transparent h-2/3 mt-auto" />
+        <div className="absolute inset-0 bg-[radial-gradient(ellipse_at_center,transparent_0%,rgba(0,0,0,0.5)_100%)] pointer-events-none" />
+        <div className="absolute inset-0 bg-gradient-to-t from-[#141313] via-transparent to-transparent h-2/3 mt-auto pointer-events-none" />
 
         {/* Subtle dimming layer for cards sitting behind top card */}
         {!isTop && (
           <div className="absolute inset-0 bg-black/25 pointer-events-none rounded-2xl transition-opacity duration-300" />
         )}
 
-        {/* Dynamic Drag-Only Swipe Feedback Stamps (Top Card Only) */}
+        {/* Dynamic Drag-Only Swipe Feedback Stamps (Top Card Only, zero backdrop-blur for 60fps mobile compositing) */}
         {isTop && (
           <>
             <motion.div
               style={{ opacity: likeOpacity }}
-              className="absolute top-7 left-7 bg-black/75 backdrop-blur-md border-2 border-white text-white font-display font-bold text-sm tracking-wider py-1.5 px-3.5 rounded-[10px] -rotate-12 pointer-events-none z-30 shadow-xl"
+              className="absolute top-7 left-7 bg-black/80 border-2 border-white text-white font-display font-bold text-sm tracking-wider py-1.5 px-3.5 rounded-[10px] -rotate-12 pointer-events-none z-30 shadow-lg md:shadow-xl"
             >
               WATCHED
             </motion.div>
             <motion.div
               style={{ opacity: passOpacity }}
-              className="absolute top-7 right-7 bg-black/75 backdrop-blur-md border-2 border-red-400/90 text-red-400 font-display font-bold text-sm tracking-wider py-1.5 px-3.5 rounded-[10px] rotate-12 text-center leading-tight pointer-events-none z-30 shadow-xl"
+              className="absolute top-7 right-7 bg-black/80 border-2 border-red-400/90 text-red-400 font-display font-bold text-sm tracking-wider py-1.5 px-3.5 rounded-[10px] rotate-12 text-center leading-tight pointer-events-none z-30 shadow-lg md:shadow-xl"
             >
               NOT WATCHED
             </motion.div>
@@ -1849,7 +1925,7 @@ function Card({
               style={{ opacity: watchlistOpacity }}
               className="absolute inset-0 flex items-center justify-center pointer-events-none z-30"
             >
-              <div className="bg-white text-black font-display font-bold text-sm tracking-wider py-2.5 px-5 rounded-full shadow-2xl">
+              <div className="bg-white text-black font-display font-bold text-sm tracking-wider py-2.5 px-5 rounded-full shadow-lg md:shadow-2xl">
                 WATCHLIST
               </div>
             </motion.div>
@@ -1857,7 +1933,7 @@ function Card({
               style={{ opacity: notInterestedOpacity }}
               className="absolute inset-0 flex items-center justify-center pointer-events-none z-30"
             >
-              <div className="bg-[#141313]/90 backdrop-blur-md border border-white/25 text-white/85 font-display font-bold text-sm tracking-wider py-2.5 px-5 rounded-full shadow-2xl">
+              <div className="bg-[#141313]/95 border border-white/25 text-white/85 font-display font-bold text-sm tracking-wider py-2.5 px-5 rounded-full shadow-lg md:shadow-2xl">
                 IGNORE
               </div>
             </motion.div>
@@ -1869,7 +1945,7 @@ function Card({
           <div className="flex justify-between items-end mb-2">
             <h2 className="text-xl md:text-2xl font-display font-bold text-white leading-tight drop-shadow-lg pr-4">{movie.title}</h2>
             {Number(movie.rating) > 0 && (
-              <div className="flex items-center gap-1 bg-black/50 backdrop-blur-sm border border-white/10 px-2 py-1 rounded-[8px] shrink-0">
+              <div className="flex items-center gap-1 bg-black/75 border border-white/10 px-2 py-1 rounded-[8px] shrink-0">
                 <Star className="w-3.5 h-3.5 fill-[#F5C518] text-[#F5C518]" aria-hidden="true" />
                 <span className="text-xs font-bold tabular-nums">{Number(movie.rating).toFixed(1)}</span>
               </div>
@@ -1899,4 +1975,4 @@ function Card({
       </motion.div>
     </motion.div>
   );
-}
+});

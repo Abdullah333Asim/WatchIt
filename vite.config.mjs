@@ -12,32 +12,32 @@ export default defineConfig(() => {
       VitePWA({
         registerType: 'autoUpdate',
         injectRegister: 'auto',
-        includeAssets: ['favicon.svg', 'apple-touch-icon.png'],
+        includeAssets: ['favicon.svg', 'apple-touch-icon-v2.png'],
         manifest: {
           name: 'WatchIt',
           short_name: 'WatchIt',
           description: 'AI Movie Recommendations & Smart Film Discovery',
           display: 'standalone',
-          background_color: '#0a0a0a',
-          theme_color: '#0a0a0a',
+          background_color: '#0c0b0b',
+          theme_color: '#0c0b0b',
           start_url: '/',
           scope: '/',
           orientation: 'portrait',
           icons: [
             {
-              src: '/pwa-192x192.png',
+              src: '/pwa-192x192-v2.png',
               sizes: '192x192',
               type: 'image/png',
               purpose: 'any',
             },
             {
-              src: '/pwa-512x512.png',
+              src: '/pwa-512x512-v2.png',
               sizes: '512x512',
               type: 'image/png',
               purpose: 'any',
             },
             {
-              src: '/pwa-maskable-512x512.png',
+              src: '/pwa-maskable-512x512-v2.png',
               sizes: '512x512',
               type: 'image/png',
               purpose: 'maskable',

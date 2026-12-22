@@ -1,5 +1,5 @@
-import { useState, useRef, useEffect, useCallback } from "react";
-import { motion, AnimatePresence } from "motion/react";
+import { useState, useRef, useEffect, useCallback, memo, type RefObject } from "react";
+import { motion, AnimatePresence, useReducedMotion } from "motion/react";
 import {
   ArrowUp,
   Plus,
@@ -63,7 +63,9 @@ const cleanVisibleChatText = (raw: string): string =>
     .replace(/<\/?movies_json[\s\S]*$/i, "")
     .trim();
 
-const MessageContent = ({ content }: { content: string }) => {
+const DRAWER_TRANSITION_EASE = [0.22, 1, 0.36, 1] as const;
+
+const MessageContent = memo(function MessageContent({ content }: { content: string }) {
   const safeContent = cleanVisibleChatText(content);
   if (!safeContent) return null;
 
@@ -72,13 +74,93 @@ const MessageContent = ({ content }: { content: string }) => {
       <Markdown>{safeContent}</Markdown>
     </div>
   );
-};
+});
+
+interface ChatMessagesListProps {
+  messages: Message[];
+  loading: boolean;
+  onMovieActionChange: (movieId: string, nextAction: ChatMovieAction | null) => void;
+  onSelectMovie: (movie: ChatMovie) => void;
+  onWatchTrailer: (movie: ChatMovie) => void;
+  chatEndRef: RefObject<HTMLDivElement | null>;
+}
+
+const ChatMessagesList = memo(function ChatMessagesList({
+  messages,
+  loading,
+  onMovieActionChange,
+  onSelectMovie,
+  onWatchTrailer,
+  chatEndRef,
+}: ChatMessagesListProps) {
+  return (
+    <div className="flex-grow overflow-y-auto pt-4 pb-36 sm:pb-40 custom-scrollbar w-full">
+      <div className="max-w-2xl mx-auto w-full px-6 flex flex-col space-y-6">
+        {messages.map((msg, i) => (
+          <motion.div
+            key={msg.id ?? i}
+            initial={{ opacity: 0, y: 10 }}
+            animate={{ opacity: 1, y: 0 }}
+            className={`flex flex-col ${
+              msg.role === "user" ? "items-end" : "items-start"
+            }`}
+          >
+            <div
+              className={`${
+                msg.role === "user"
+                  ? "max-w-[85%] md:max-w-[75%] bg-[#222121] border border-white/10 text-white rounded-2xl rounded-br-sm shadow-lg md:shadow-xl px-4 py-2.5"
+                  : "w-full max-w-full md:max-w-[95%] bg-[#141313] md:bg-[#141313]/85 md:backdrop-blur-xl text-[#e5e2e1] rounded-2xl rounded-bl-sm border border-white/10 p-4"
+              }`}
+            >
+              <MessageContent content={msg.content} />
+            </div>
+
+            {msg.role === "ai" && msg.movies && msg.movies.length > 0 && (
+              <div className="mt-3 w-full max-w-full md:max-w-[95%]">
+                <ChatMovieCards
+                  movies={msg.movies}
+                  onActionChange={onMovieActionChange}
+                  onSelectMovie={onSelectMovie}
+                  onWatchTrailer={onWatchTrailer}
+                />
+              </div>
+            )}
+          </motion.div>
+        ))}
+        {loading && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            className="flex justify-start"
+          >
+            <div className="bg-[#141313] md:bg-[#141313]/85 md:backdrop-blur-xl p-4 rounded-2xl rounded-bl-sm border border-white/10 flex gap-2">
+              <span
+                className="w-2 h-2 bg-white/50 rounded-full animate-bounce"
+                style={{ animationDelay: "0ms" }}
+              />
+              <span
+                className="w-2 h-2 bg-white/50 rounded-full animate-bounce"
+                style={{ animationDelay: "150ms" }}
+              />
+              <span
+                className="w-2 h-2 bg-white/50 rounded-full animate-bounce"
+                style={{ animationDelay: "300ms" }}
+              />
+            </div>
+          </motion.div>
+        )}
+        <div ref={chatEndRef} className="h-4 shrink-0" />
+      </div>
+    </div>
+  );
+});
 
 export default function ChatView({
   onSidebarToggle,
 }: {
   onSidebarToggle?: (isOpen: boolean) => void;
 }) {
+  const prefersReducedMotion = useReducedMotion();
   const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState("");
   const [loading, setLoading] = useState(false);
@@ -455,13 +537,13 @@ export default function ChatView({
     };
   }, [openSidebar]);
 
-  const closeSidebar = () => {
+  const closeSidebar = useCallback(() => {
     if (window.history.state?.chatSidebar) {
       window.history.back();
     } else {
       setIsSidebarOpen(false);
     }
-  };
+  }, []);
 
   const handleDeleteChat = async (e: React.MouseEvent, chatId: string) => {
     e.stopPropagation();
@@ -643,65 +725,15 @@ export default function ChatView({
           </div>
         ) : (
           <>
-            {/* Active Conversation Stream */}
-            <div className="flex-grow overflow-y-auto pt-4 pb-36 sm:pb-40 custom-scrollbar w-full">
-              <div className="max-w-2xl mx-auto w-full px-6 flex flex-col space-y-6">
-                {messages.map((msg, i) => (
-                  <motion.div
-                    key={msg.id ?? i}
-                    initial={{ opacity: 0, y: 10 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    className={`flex flex-col ${
-                      msg.role === "user" ? "items-end" : "items-start"
-                    }`}
-                  >
-                    <div
-                      className={`${
-                        msg.role === "user"
-                          ? "max-w-[85%] md:max-w-[75%] bg-[#222121] border border-white/10 text-white rounded-2xl rounded-br-sm shadow-xl px-4 py-2.5"
-                          : "w-full max-w-full md:max-w-[95%] bg-[#141313]/85 backdrop-blur-xl text-[#e5e2e1] rounded-2xl rounded-bl-sm border border-white/10 p-4"
-                      }`}
-                    >
-                      <MessageContent content={msg.content} />
-                    </div>
-
-                    {msg.role === "ai" && msg.movies && msg.movies.length > 0 && (
-                      <div className="mt-3 w-full max-w-full md:max-w-[95%]">
-                        <ChatMovieCards
-                          movies={msg.movies}
-                          onActionChange={handleMovieActionChange}
-                          onSelectMovie={setSelectedMovie}
-                          onWatchTrailer={handleWatchTrailer}
-                        />
-                      </div>
-                    )}
-                  </motion.div>
-                ))}
-                {loading && (
-                  <motion.div
-                    initial={{ opacity: 0 }}
-                    animate={{ opacity: 1 }}
-                    className="flex justify-start"
-                  >
-                    <div className="bg-[#141313]/85 backdrop-blur-xl p-4 rounded-2xl rounded-bl-sm border border-white/10 flex gap-2">
-                      <span
-                        className="w-2 h-2 bg-white/50 rounded-full animate-bounce"
-                        style={{ animationDelay: "0ms" }}
-                      />
-                      <span
-                        className="w-2 h-2 bg-white/50 rounded-full animate-bounce"
-                        style={{ animationDelay: "150ms" }}
-                      />
-                      <span
-                        className="w-2 h-2 bg-white/50 rounded-full animate-bounce"
-                        style={{ animationDelay: "300ms" }}
-                      />
-                    </div>
-                  </motion.div>
-                )}
-                <div ref={chatEndRef} className="h-4 shrink-0" />
-              </div>
-            </div>
+            {/* Active Conversation Stream (memoized so toggling the sidebar does not re-render bubbles/cards) */}
+            <ChatMessagesList
+              messages={messages}
+              loading={loading}
+              onMovieActionChange={handleMovieActionChange}
+              onSelectMovie={setSelectedMovie}
+              onWatchTrailer={handleWatchTrailer}
+              chatEndRef={chatEndRef}
+            />
 
             {/* Smoothly Docked Bottom Composer */}
             <motion.div
@@ -715,28 +747,36 @@ export default function ChatView({
           </>
         )}
 
-        {/* Sidebar for Chat History */}
+        {/* Sidebar for Chat History (pure compositor opacity overlay + transform-only solid drawer) */}
         <AnimatePresence>
           {isSidebarOpen && (
-            <>
-              <motion.div
-                initial={{ opacity: 0 }}
-                animate={{ opacity: 1 }}
-                exit={{ opacity: 0 }}
-                transition={{ duration: 0.18 }}
-                onClick={closeSidebar}
-                className="fixed inset-0 bg-black/60 backdrop-blur-[2px] z-40"
-              />
-              <motion.aside
-                role="dialog"
-                aria-modal="true"
-                aria-label="Chat history"
-                initial={{ x: "-100%" }}
-                animate={{ x: 0 }}
-                exit={{ x: "-100%" }}
-                transition={{ type: "spring", damping: 28, stiffness: 260 }}
-                className="fixed top-0 left-0 w-[280px] sm:w-[300px] h-full bg-[#111010]/95 backdrop-blur-xl border-r border-white/10 z-50 shadow-2xl flex flex-col"
-              >
+            <motion.div
+              key="chat-sidebar-overlay"
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: prefersReducedMotion ? 0.01 : 0.18, ease: "easeOut" }}
+              onClick={closeSidebar}
+              className="fixed inset-0 bg-black/65 z-40"
+            />
+          )}
+          {isSidebarOpen && (
+            <motion.aside
+              key="chat-sidebar-drawer"
+              role="dialog"
+              aria-modal="true"
+              aria-label="Chat history"
+              initial={{ x: "-100%" }}
+              animate={{ x: 0 }}
+              exit={{ x: "-100%" }}
+              transition={
+                prefersReducedMotion
+                  ? { duration: 0.01 }
+                  : { type: "tween", ease: DRAWER_TRANSITION_EASE, duration: 0.22 }
+              }
+              style={{ willChange: "transform" }}
+              className="fixed top-0 left-0 w-[280px] sm:w-[300px] h-full bg-[#111010] border-r border-white/10 z-50 shadow-2xl flex flex-col"
+            >
                 {/* Drawer Header */}
                 <div className="px-4 py-4 pt-[calc(1rem+env(safe-area-inset-top))] border-b border-white/[0.07] flex items-center justify-between shrink-0">
                   <h2 className="text-sm font-semibold text-white tracking-tight">Chats</h2>
@@ -810,7 +850,6 @@ export default function ChatView({
                   </div>
                 </div>
               </motion.aside>
-            </>
           )}
         </AnimatePresence>
 

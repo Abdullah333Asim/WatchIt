@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, memo } from "react";
 import { Bookmark, Check, Play, Star, Film } from "lucide-react";
 import { fetchWithUser } from "../lib/api";
 import { isTvMedia, getMediaType, type MediaType } from "../lib/media";
@@ -119,7 +119,7 @@ export function toggleChatMovieSwipe(
   return next;
 }
 
-function ChatMovieCard({
+const ChatMovieCard = memo(function ChatMovieCard({
   movie,
   onActionChange,
   onSelectMovie,
@@ -159,7 +159,7 @@ function ChatMovieCard({
 
         {/* TV Badge */}
         {isTvMedia(movie) && (
-          <span className="absolute top-2 left-2 z-10 pointer-events-none px-1.5 py-0.5 rounded bg-black/70 backdrop-blur-sm border border-white/15 text-[10px] font-semibold uppercase tracking-wider text-white/85 leading-none">
+          <span className="absolute top-2 left-2 z-10 pointer-events-none px-1.5 py-0.5 rounded bg-black/80 md:bg-black/70 md:backdrop-blur-sm border border-white/15 text-[10px] font-semibold uppercase tracking-wider text-white/85 leading-none">
             TV
           </span>
         )}
@@ -174,7 +174,7 @@ function ChatMovieCard({
             <span />
           )}
           {movie.rating > 0 && (
-            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[6px] bg-black/70 backdrop-blur-sm border border-white/10 text-[11px] font-semibold text-white">
+            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[6px] bg-black/80 md:bg-black/70 md:backdrop-blur-sm border border-white/10 text-[11px] font-semibold text-white">
               <Star className="w-2.5 h-2.5 text-[#F5C518] fill-[#F5C518]" aria-hidden="true" />
               {movie.rating.toFixed(1)}
             </span>
@@ -239,9 +239,9 @@ function ChatMovieCard({
       </div>
     </div>
   );
-}
+});
 
-export default function ChatMovieCards({
+const ChatMovieCards = memo(function ChatMovieCards({
   movies,
   onActionChange,
   onSelectMovie,
@@ -266,4 +266,6 @@ export default function ChatMovieCards({
       ))}
     </div>
   );
-}
+});
+
+export default ChatMovieCards;
