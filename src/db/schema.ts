@@ -28,6 +28,7 @@ export const swipes = pgTable('swipes', {
   userId: text('user_id').notNull().references(() => users.id),
   movieId: text('movie_id').notNull().references(() => movies.id),
   action: text('action'),
+  sentiment: text('sentiment'),
   timestamp: timestamp('timestamp').defaultNow()
 }, (table) => ({
   pk: primaryKey({ columns: [table.userId, table.movieId] }),

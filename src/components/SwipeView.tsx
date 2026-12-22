@@ -1,12 +1,13 @@
 import { useState, useEffect, useRef, useCallback } from "react";
 import { motion, useMotionValue, useTransform, useAnimation, AnimatePresence, useReducedMotion } from "motion/react";
-import { Star, ArrowLeft, ArrowRight, ArrowUp, ArrowDown, X, RotateCcw, Play, SlidersHorizontal } from "lucide-react";
+import { Star, ArrowLeft, ArrowRight, ArrowUp, ArrowDown, X, RotateCcw, Play, SlidersHorizontal, Heart, Meh, ThumbsDown } from "lucide-react";
 import { onAuthStateChanged, type User } from "firebase/auth";
 import { extractDominantColor } from "../lib/color";
 import { fetchWithUser } from "../lib/api";
 import { auth } from "../lib/firebase";
 import { usePageMetaOverride } from "../hooks/usePageMeta";
 import WatchProviders from "./WatchProviders";
+import type { MovieSentiment } from "./SentimentPicker";
 import SwipeFiltersModal, {
   SwipeFilters,
   DEFAULT_SWIPE_FILTERS,
@@ -110,6 +111,12 @@ export default function SwipeView({
   }));
   const [isFilterOpen, setIsFilterOpen] = useState(false);
   const [isExhausted, setIsExhausted] = useState(() => (hasInitialCache ? cachedExhausted : false));
+  const [sentimentPrompt, setSentimentPrompt] = useState<{
+    id: number;
+    movieId: string;
+    title: string;
+    selected: MovieSentiment | null;
+  } | null>(null);
 
   const inFlightSwipesRef = useRef<Map<string, Promise<any>>>(cachedInFlightSwipes);
   const moviesRef = useRef<Movie[]>(movies);
@@ -118,6 +125,7 @@ export default function SwipeView({
   const activeFiltersRef = useRef<SwipeFilters>(activeFilters);
   const isSwipingRef = useRef<boolean>(false);
   const undoToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const sentimentTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const fetchRequestIdRef = useRef<number>(0);
   const abortControllerRef = useRef<AbortController | null>(null);
   const isFetchingRef = useRef<boolean>(false);
@@ -164,6 +172,9 @@ export default function SwipeView({
     return () => {
       if (undoToastTimerRef.current) {
         clearTimeout(undoToastTimerRef.current);
+      }
+      if (sentimentTimerRef.current) {
+        clearTimeout(sentimentTimerRef.current);
       }
     };
   }, []);
@@ -518,6 +529,25 @@ export default function SwipeView({
     });
     setRewindCard(null);
 
+    if (sentimentTimerRef.current) {
+      clearTimeout(sentimentTimerRef.current);
+      sentimentTimerRef.current = null;
+    }
+    if (action === 'Watched') {
+      setSentimentPrompt({
+        id: Date.now(),
+        movieId: currentMovie.id,
+        title: currentMovie.title,
+        selected: null,
+      });
+      sentimentTimerRef.current = setTimeout(() => {
+        setSentimentPrompt(null);
+        sentimentTimerRef.current = null;
+      }, 3500);
+    } else {
+      setSentimentPrompt(null);
+    }
+
     enqueueSwipeMutation(currentMovie.id, () =>
       fetchWithUser('/api/swipe', {
         method: 'POST',
@@ -562,6 +592,11 @@ export default function SwipeView({
     currentIndexRef.current = lastEntry.previousIndex;
     setCurrentIndex(lastEntry.previousIndex);
     showUndoToast(lastEntry.title);
+    if (sentimentTimerRef.current) {
+      clearTimeout(sentimentTimerRef.current);
+      sentimentTimerRef.current = null;
+    }
+    setSentimentPrompt(null);
 
     // Await any in-flight POST for this movie before sending DELETE so DELETE can never overtake POST
     enqueueSwipeMutation(lastEntry.movieId, () =>
@@ -578,6 +613,37 @@ export default function SwipeView({
         })
     );
   }, [enqueueSwipeMutation, showUndoToast]);
+
+  const handleQuickSentiment = useCallback((movieId: string, sentiment: MovieSentiment) => {
+    if (sentimentTimerRef.current) {
+      clearTimeout(sentimentTimerRef.current);
+    }
+    setSentimentPrompt(prev =>
+      prev && prev.movieId === movieId ? { ...prev, selected: sentiment } : prev
+    );
+    sentimentTimerRef.current = setTimeout(() => {
+      setSentimentPrompt(prev => (prev && prev.movieId === movieId ? null : prev));
+      sentimentTimerRef.current = null;
+    }, 450);
+
+    // Chained after any in-flight POST /api/swipe for this movie so it can never race ahead of the insert
+    enqueueSwipeMutation(movieId, () =>
+      fetchWithUser(`/api/swipe/${encodeURIComponent(movieId)}/sentiment`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sentiment }),
+      })
+        .then(res => {
+          if (res.ok) {
+            window.dispatchEvent(new Event('watchit:swipes-updated'));
+            window.dispatchEvent(new CustomEvent('watchit:sentiment-updated', { detail: { movieId, sentiment } }));
+          }
+        })
+        .catch(err => {
+          console.error("Sentiment request error:", err);
+        })
+    );
+  }, [enqueueSwipeMutation]);
 
   const handleRewindComplete = useCallback((movieId: string) => {
     setRewindCard(prev => (prev && prev.movieId === movieId ? null : prev));
@@ -659,6 +725,56 @@ export default function SwipeView({
             <div className="bg-[#161616]/90 backdrop-blur-xl border border-white/15 text-white/90 text-xs font-medium px-3.5 py-1.5 rounded-full shadow-2xl flex items-center gap-2">
               <RotateCcw className="w-3.5 h-3.5 text-yellow-400 shrink-0" aria-hidden="true" />
               <span className="truncate">Rewound · {undoToast.title}</span>
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Post-Swipe Sentiment Pill (non-blocking) */}
+      <AnimatePresence>
+        {sentimentPrompt && (
+          <motion.div
+            key={sentimentPrompt.id}
+            initial={{ opacity: 0, y: 12, scale: 0.96 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: 8, scale: 0.96 }}
+            transition={{ duration: 0.18 }}
+            className="fixed bottom-[calc(5.25rem+env(safe-area-inset-bottom))] md:bottom-[5.75rem] left-1/2 -translate-x-1/2 z-[65] pointer-events-none max-w-[92vw]"
+          >
+            <div
+              role="group"
+              aria-label={`Rate ${sentimentPrompt.title}`}
+              className="pointer-events-auto bg-[#141313]/95 backdrop-blur-xl border border-white/15 rounded-full pl-3.5 pr-1.5 py-1.5 shadow-2xl flex items-center gap-2.5"
+            >
+              <span className="text-xs font-medium text-white/80 truncate max-w-[145px] sm:max-w-[195px]">
+                {sentimentPrompt.title}
+              </span>
+              <div className="flex items-center gap-1 shrink-0">
+                {([
+                  { value: 'loved' as const, label: 'Loved', icon: Heart },
+                  { value: 'meh' as const, label: 'Meh', icon: Meh },
+                  { value: 'disliked' as const, label: 'Disliked', icon: ThumbsDown },
+                ]).map(({ value, label, icon: Icon }) => {
+                  const active = sentimentPrompt.selected === value;
+                  return (
+                    <button
+                      key={value}
+                      type="button"
+                      onClick={() => handleQuickSentiment(sentimentPrompt.movieId, value)}
+                      aria-label={label}
+                      title={label}
+                      aria-pressed={active}
+                      className={`w-7 h-7 rounded-full flex items-center justify-center transition-all cursor-pointer active:scale-95 focus-visible:outline-2 focus-visible:outline-white/70 focus-visible:outline-offset-1 ${
+                        active
+                          ? 'bg-white text-black'
+                          : 'bg-white/[0.06] text-white/65 hover:bg-white/15 hover:text-white'
+                      }`}
+                    >
+                      <Icon className={`w-3.5 h-3.5 ${active && value === 'loved' ? 'fill-current' : ''}`} aria-hidden="true" />
+                    </button>
+                  );
+                })}
+              </div>
             </div>
           </motion.div>
         )}

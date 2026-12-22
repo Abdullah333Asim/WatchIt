@@ -378,6 +378,29 @@ export function createApp() {
     }
   });
 
+  type SwipeSentiment = "loved" | "meh" | "disliked";
+  const VALID_SENTIMENTS = new Set<SwipeSentiment>(["loved", "meh", "disliked"]);
+
+  const normalizeStoredSentiment = (val: string | null | undefined): SwipeSentiment | null => {
+    if (!val) return null;
+    const lower = val.trim().toLowerCase();
+    return VALID_SENTIMENTS.has(lower as SwipeSentiment) ? (lower as SwipeSentiment) : null;
+  };
+
+  const parseSentimentInput = (
+    val: unknown
+  ): { valid: boolean; value: SwipeSentiment | null; provided: boolean } => {
+    if (val === undefined) return { valid: true, value: null, provided: false };
+    if (val === null || val === "") return { valid: true, value: null, provided: true };
+    if (typeof val === "string") {
+      const lower = val.trim().toLowerCase();
+      if (VALID_SENTIMENTS.has(lower as SwipeSentiment)) {
+        return { valid: true, value: lower as SwipeSentiment, provided: true };
+      }
+    }
+    return { valid: false, value: null, provided: true };
+  };
+
   app.get("/api/search", requireAuth, async (req, res) => {
     const userId = (req as AuthRequest).user!.uid;
     const rawQuery = typeof req.query.q === "string" ? req.query.q.trim() : "";
@@ -395,7 +418,7 @@ export function createApp() {
       const movieIds = tmdbResults.map((m) => m.id);
       const [userSwipes, storedMovies] = await Promise.all([
         db
-          .select({ movieId: swipes.movieId, action: swipes.action })
+          .select({ movieId: swipes.movieId, action: swipes.action, sentiment: swipes.sentiment })
           .from(swipes)
           .where(and(eq(swipes.userId, userId), inArray(swipes.movieId, movieIds))),
         db
@@ -409,6 +432,13 @@ export function createApp() {
           .where(inArray(movies.id, movieIds)),
       ]);
 
+      const sentimentByMovieId = new Map<string, SwipeSentiment | null>();
+      for (const row of userSwipes) {
+        sentimentByMovieId.set(
+          row.movieId,
+          row.action === "Watched" ? normalizeStoredSentiment(row.sentiment) : null
+        );
+      }
       const actionByMovieId = new Map<string, "Watched" | "Watchlist" | "Pass" | null>();
       for (const row of userSwipes) {
         if (row.action === "Watched") {
@@ -432,6 +462,7 @@ export function createApp() {
           imdb_id: stored?.imdbId || movie.imdb_id,
           trailer_key: stored?.trailerKey || movie.trailer_key,
           userAction: actionByMovieId.get(movie.id) ?? null,
+          sentiment: sentimentByMovieId.get(movie.id) ?? null,
         };
       });
 
@@ -443,7 +474,11 @@ export function createApp() {
   });
 
   app.post("/api/swipe", requireAuth, async (req, res) => {
-    let { movieId, action, movie } = req.body;
+    let { movieId, action, movie, sentiment } = req.body;
+    const parsedSentiment = parseSentimentInput(sentiment);
+    if (!parsedSentiment.valid) {
+      return res.status(400).json({ error: "Invalid sentiment value" });
+    }
     if (action === 'Not Watched') action = 'Pass';
     const userId = (req as AuthRequest).user!.uid;
     
@@ -456,6 +491,16 @@ export function createApp() {
       return res.status(400).json({ error: "movieId and action are required" });
     }
 
+    // Sentiment only applies to Watched; any other action resets it. If not provided, keep existing Watched sentiment.
+    const sentimentSet: any =
+      action !== "Watched"
+        ? null
+        : parsedSentiment.provided
+        ? parsedSentiment.value
+        : sql`CASE WHEN swipes.action = 'Watched' THEN swipes.sentiment ELSE NULL END`;
+    const insertSentiment: SwipeSentiment | null =
+      action === "Watched" && parsedSentiment.provided ? parsedSentiment.value : null;
+
     try {
       const movieReady = await ensureMovieInDb(normalizedMovieId, movie);
       if (!movieReady) {
@@ -463,22 +508,22 @@ export function createApp() {
       }
 
       await db.insert(swipes)
-        .values({ userId, movieId: normalizedMovieId, action, timestamp: new Date() })
+        .values({ userId, movieId: normalizedMovieId, action, sentiment: insertSentiment, timestamp: new Date() })
         .onConflictDoUpdate({
           target: [swipes.userId, swipes.movieId],
-          set: { action, timestamp: new Date() }
+          set: { action, sentiment: sentimentSet, timestamp: new Date() }
         });
       return res.json({ success: true });
     } catch (insertError: any) {
       console.error("Swipe Save Failed (Insert/Upsert):", insertError);
       try {
         await db.update(swipes)
-          .set({ action, timestamp: new Date() })
+          .set({ action, sentiment: sentimentSet, timestamp: new Date() })
           .where(and(eq(swipes.userId, userId), eq(swipes.movieId, normalizedMovieId)));
 
         await db.execute(sql`
-          INSERT INTO swipes (user_id, movie_id, action, timestamp)
-          VALUES (${userId}, ${normalizedMovieId}, ${action}, NOW())
+          INSERT INTO swipes (user_id, movie_id, action, sentiment, timestamp)
+          VALUES (${userId}, ${normalizedMovieId}, ${action}, ${insertSentiment}, NOW())
           ON CONFLICT (user_id, movie_id) DO UPDATE
           SET action = ${action}, timestamp = NOW()
         `);
@@ -504,15 +549,57 @@ export function createApp() {
 
   app.put("/api/swipe/:movieId", requireAuth, async (req, res) => {
     const { movieId } = req.params;
-    let { action } = req.body;
+    let { action, sentiment } = req.body;
     if (action === 'Not Watched') action = 'Pass';
     const userId = (req as AuthRequest).user!.uid;
     try {
-      await db.update(swipes).set({ action, timestamp: new Date() }).where(and(eq(swipes.userId, userId), eq(swipes.movieId, movieId)));
+      const parsedSentiment = parseSentimentInput(sentiment);
+      if (!parsedSentiment.valid) {
+        return res.status(400).json({ error: "Invalid sentiment value" });
+      }
+      const sentimentSet: any =
+        action !== "Watched"
+          ? null
+          : parsedSentiment.provided
+          ? parsedSentiment.value
+          : sql`CASE WHEN swipes.action = 'Watched' THEN swipes.sentiment ELSE NULL END`;
+      await db.update(swipes).set({ action, sentiment: sentimentSet, timestamp: new Date() }).where(and(eq(swipes.userId, userId), eq(swipes.movieId, movieId)));
       res.json({ success: true });
     } catch (error) {
       console.error("Put swipe error", error);
       res.status(500).json({ error: "Internal server error" });
+    }
+  });
+
+  app.patch("/api/swipe/:movieId/sentiment", requireAuth, async (req, res) => {
+    const normalizedMovieId = String(req.params.movieId || "").trim();
+    const userId = (req as AuthRequest).user!.uid;
+    if (!normalizedMovieId) {
+      return res.status(400).json({ error: "movieId is required" });
+    }
+    const parsed = parseSentimentInput(req.body?.sentiment);
+    if (!parsed.provided || !parsed.valid) {
+      return res.status(400).json({ error: "sentiment must be 'loved', 'meh', 'disliked', or null" });
+    }
+    try {
+      const updated = await db
+        .update(swipes)
+        .set({ sentiment: parsed.value })
+        .where(
+          and(
+            eq(swipes.userId, userId),
+            eq(swipes.movieId, normalizedMovieId),
+            eq(swipes.action, "Watched")
+          )
+        )
+        .returning({ movieId: swipes.movieId, sentiment: swipes.sentiment });
+      if (updated.length === 0) {
+        return res.status(404).json({ error: "Watched movie entry not found" });
+      }
+      return res.json({ success: true, movieId: normalizedMovieId, sentiment: parsed.value });
+    } catch (error) {
+      console.error("Patch sentiment error", error);
+      return res.status(500).json({ error: "Internal server error" });
     }
   });
 
@@ -552,7 +639,7 @@ export function createApp() {
             m.poster_url, 
             m.rating, 
             m.imdb_id, 
-            m.trailer_key, 
+            m.trailer_key, s.sentiment, 
             s.action 
           FROM swipes s 
           JOIN movies m ON s.movie_id = m.id 
@@ -580,7 +667,10 @@ export function createApp() {
         avatar_url: user.avatarUrl,
         taste_dna: user.tasteDna ? JSON.parse(user.tasteDna) : {},
         counts,
-        history
+        history: history.map((h: any) => ({
+          ...h,
+          sentiment: h.action === 'Watched' ? normalizeStoredSentiment(h.sentiment) : null
+        }))
       });
     } catch (error) {
       console.error("Get profile error", error);
@@ -601,7 +691,10 @@ export function createApp() {
   });
 
   type NormalizedSwipeAction = "Watched" | "Watchlist" | "Pass" | null;
-  type ChatMoviePayload = SearchTMDBMovie & { userAction: NormalizedSwipeAction };
+  type ChatMoviePayload = SearchTMDBMovie & {
+    userAction: NormalizedSwipeAction;
+    sentiment: SwipeSentiment | null;
+  };
 
   const WATCHIT_MOVIES_MARKER_RE = /\n?<!--WATCHIT_MOVIES:([\s\S]*?)-->\s*/gi;
   const MOVIES_JSON_TAG_RE = /<movies_json>([\s\S]*?)<\/movies_json>/gi;
@@ -808,7 +901,7 @@ export function createApp() {
 
     const [userSwipes, storedMovies] = await Promise.all([
       db
-        .select({ movieId: swipes.movieId, action: swipes.action })
+        .select({ movieId: swipes.movieId, action: swipes.action, sentiment: swipes.sentiment })
         .from(swipes)
         .where(and(eq(swipes.userId, userId), inArray(swipes.movieId, allIds))),
       db
@@ -823,8 +916,13 @@ export function createApp() {
     ]);
 
     const actionById = new Map<string, NormalizedSwipeAction>();
+    const sentimentById = new Map<string, SwipeSentiment | null>();
     for (const row of userSwipes) {
       actionById.set(row.movieId, normalizeSwipeAction(row.action));
+      sentimentById.set(
+        row.movieId,
+        row.action === "Watched" ? normalizeStoredSentiment(row.sentiment) : null
+      );
     }
     const storedById = new Map(storedMovies.map((m) => [m.id, m]));
 
@@ -837,6 +935,7 @@ export function createApp() {
           imdb_id: stored?.imdbId || m.imdb_id,
           trailer_key: stored?.trailerKey || m.trailer_key,
           userAction: actionById.get(m.id) ?? null,
+          sentiment: sentimentById.get(m.id) ?? null,
         };
       })
     );
@@ -966,10 +1065,52 @@ export function createApp() {
 
     try {
       const user = (await db.select({ tasteDna: users.tasteDna }).from(users).where(eq(users.id, userId))).at(0) as any;
-      const historyResult = await db.execute(sql`SELECT m.title, s.action FROM movies m JOIN swipes s ON m.id = s.movie_id WHERE s.user_id = ${userId} ORDER BY s.timestamp DESC LIMIT 20`);
+      const historyResult = await db.execute(sql`
+        SELECT m.title, m.year, s.action, s.sentiment
+        FROM movies m
+        JOIN swipes s ON m.id = s.movie_id
+        WHERE s.user_id = ${userId}
+          AND s.action IN ('Watched', 'Watchlist', 'Not Interested')
+        ORDER BY s.timestamp DESC
+      `);
       const history = (historyResult.rows || historyResult) as any[];
       
-      const historyStr = history.map(h => `${h.title} (${h.action})`).join(", ");
+      const fmtTitle = (h: any, suffix = "") =>
+        `${h.title}${Number(h.year) > 0 ? ` (${h.year})` : ""}${suffix}`;
+      const lovedTitles = history
+        .filter((h) => h.action === "Watched" && normalizeStoredSentiment(h.sentiment) === "loved")
+        .slice(0, 60)
+        .map((h) => fmtTitle(h));
+      const dislikedTitles = history
+        .filter((h) => h.action === "Watched" && normalizeStoredSentiment(h.sentiment) === "disliked")
+        .slice(0, 40)
+        .map((h) => fmtTitle(h));
+      const neutralWatchedTitles = history
+        .filter((h) => {
+          if (h.action !== "Watched") return false;
+          const s = normalizeStoredSentiment(h.sentiment);
+          return s === null || s === "meh";
+        })
+        .slice(0, 150)
+        .map((h) => fmtTitle(h, normalizeStoredSentiment(h.sentiment) === "meh" ? " [Meh]" : ""));
+      const watchlistTitles = history
+        .filter((h) => h.action === "Watchlist")
+        .slice(0, 60)
+        .map((h) => fmtTitle(h));
+      const notInterestedTitles = history
+        .filter((h) => h.action === "Not Interested")
+        .slice(0, 40)
+        .map((h) => fmtTitle(h));
+
+      const historyStr = [
+        `- Loved (strong positive signal — recommend more films with similar tone, craft, and themes; do not re-recommend): ${lovedTitles.length ? lovedTitles.join(", ") : "None yet"}`,
+        `- Disliked (strong negative signal — actively avoid similar tone, pacing, or tropes; do not re-recommend): ${dislikedTitles.length ? dislikedTitles.join(", ") : "None yet"}`,
+        `- Watched (Neutral / Unrated / Meh — already seen; do not re-recommend): ${neutralWatchedTitles.length ? neutralWatchedTitles.join(", ") : "None yet"}`,
+        `- Watchlist (already queued — mild positive taste signal; do not re-recommend): ${watchlistTitles.length ? watchlistTitles.join(", ") : "None yet"}`,
+        ...(notInterestedTitles.length
+          ? [`- Not Interested (explicitly skipped — do not recommend): ${notInterestedTitles.join(", ")}`]
+          : []),
+      ].join("\n");
       
       let convId = conversationId;
       if (!convId) {

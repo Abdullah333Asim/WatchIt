@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { Bookmark, Check, Play, Star, Film } from "lucide-react";
 import { fetchWithUser } from "../lib/api";
+import type { MovieSentiment } from "./SentimentPicker";
 
 export type ChatMovieAction = "Watched" | "Watchlist" | "Pass";
 
@@ -19,6 +20,7 @@ export interface ChatMovie {
   imdb_id?: string | null;
   trailer_key?: string | null;
   userAction: ChatMovieAction | null;
+  sentiment?: MovieSentiment | null;
 }
 
 interface ChatMovieCardsProps {

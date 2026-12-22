@@ -6,6 +6,7 @@ import { logout } from "../lib/firebase.ts";
 import StarRating from "./StarRating";
 import { usePageMetaOverride } from "../hooks/usePageMeta";
 import WatchProviders from "./WatchProviders";
+import SentimentPicker, { SentimentCornerBadge, type MovieSentiment } from "./SentimentPicker";
 const isPassAction = (action: string | undefined | null) => action === 'Pass' || action === 'Not Watched';
 const matchesListType = (action: string | undefined | null, type: 'Watched' | 'Watchlist' | 'Pass') => {
   if (type === 'Pass') return isPassAction(action);
@@ -383,7 +384,7 @@ export default function ProfileView({ onViewList, isActive = true }: { onViewLis
           ...(prevActionKey ? { [prevActionKey]: Math.max(0, (prev.counts?.[prevActionKey] || 0) - 1) } : {}),
           watchlist: (prev.counts?.watchlist || 0) + 1
         },
-        history: prev.history.map((h: any) => (h.movie_id === movieId || h.id === movieId) ? { ...h, action: 'Watchlist' } : h)
+        history: prev.history.map((h: any) => (h.movie_id === movieId || h.id === movieId) ? { ...h, action: 'Watchlist', sentiment: null } : h)
       }) : prev);
       handleCloseMovie();
       await fetchWithUser(`/api/swipe/${movieId}`, {
@@ -394,6 +395,14 @@ export default function ProfileView({ onViewList, isActive = true }: { onViewLis
     } catch (e) {
       console.error(e);
     }
+  };
+
+  const handleUpdateSentiment = (movieId: string, nextSentiment: MovieSentiment | null) => {
+    setProfile((prev: any) => prev ? ({
+      ...prev,
+      history: prev.history.map((h: any) => (h.id === movieId || h.movie_id === movieId) ? { ...h, sentiment: nextSentiment } : h)
+    }) : prev);
+    setSelectedMovie((prev: any) => prev && prev.id === movieId ? { ...prev, sentiment: nextSentiment } : prev);
   };
 
   const renderMovieList = (title: string, actionType: 'Watchlist' | 'Watched' | 'Pass') => {
@@ -420,6 +429,7 @@ export default function ProfileView({ onViewList, isActive = true }: { onViewLis
             <div key={movie.id} onClick={() => handleSelectMovie(movie)} className="group relative aspect-[2/3] rounded-md overflow-hidden cursor-pointer transform hover:scale-[1.02] transition-all duration-300 shadow-xl border border-white/5">
               <img src={movie.poster_url || undefined} loading="lazy" decoding="async" className="w-full h-full object-cover" alt={movie.title ? `Poster for ${movie.title}` : "Movie poster"} />
               <div className="absolute inset-0 bg-gradient-to-t from-black via-black/20 to-transparent" />
+              {actionType === 'Watched' && <SentimentCornerBadge sentiment={movie.sentiment} />}
               <div className="absolute bottom-0 left-0 w-full p-2 glass-panel !border-0 !rounded-none translate-y-2 group-hover:translate-y-0 transition-transform">
                 <h3 className="text-[10px] sm:text-xs font-bold text-white truncate px-1">{movie.title}</h3>
               </div>
@@ -651,6 +661,15 @@ export default function ProfileView({ onViewList, isActive = true }: { onViewLis
                     </div>
 
                     {/* Where to Watch Section */}
+                                        {selectedMovie.action === 'Watched' && (
+                      <SentimentPicker
+                        movieId={selectedMovie.id}
+                        value={selectedMovie.sentiment ?? null}
+                        onChange={(next) => handleUpdateSentiment(selectedMovie.id, next)}
+                        compact
+                      />
+                    )}
+
                     <WatchProviders movieId={selectedMovie.id} compact />
 
                     {/* Main Cast Section */}

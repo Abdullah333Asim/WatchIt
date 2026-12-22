@@ -77,6 +77,7 @@ var swipes = (0, import_pg_core.pgTable)("swipes", {
   userId: (0, import_pg_core.text)("user_id").notNull().references(() => users.id),
   movieId: (0, import_pg_core.text)("movie_id").notNull().references(() => movies.id),
   action: (0, import_pg_core.text)("action"),
+  sentiment: (0, import_pg_core.text)("sentiment"),
   timestamp: (0, import_pg_core.timestamp)("timestamp").defaultNow()
 }, (table) => ({
   pk: (0, import_pg_core.primaryKey)({ columns: [table.userId, table.movieId] }),
@@ -152,14 +153,15 @@ var ai = geminiApiKey ? new import_genai.GoogleGenAI({
 }) : null;
 async function getRecommendations(preferences, history, query, chatHistoryText = "") {
   const safePreferences = (preferences || "").replace(/[\r\n\t]+/g, " ").slice(0, 600);
-  const safeHistory = (history || "").replace(/[\r\n\t]+/g, " ").slice(0, 1e3);
+  const safeHistory = (history || "").replace(/\r/g, "").slice(0, 12e3);
   const safeQuery = (query || "").replace(/[\r\n\t]+/g, " ").slice(0, 500);
   const safeChatHistory = (chatHistoryText || "").slice(0, 2400);
   const prompt = `
 You are WatchIt's AI cinema curator \u2014 knowledgeable, concise, and perceptive, speaking naturally like a sharp cinephile in a dark screening room.
 
 User's Taste Notes: ${safePreferences || "Not specified yet."}
-User's Recently Logged Movies (DO NOT recommend these again): ${safeHistory || "None yet."}
+User's Watch History & Taste Signals (NEVER re-recommend any film listed below):
+${safeHistory || "- None yet."}
 
 Previous Conversation:
 ${safeChatHistory || "None."}
@@ -172,6 +174,7 @@ Response Rules:
 <movies_json>[{"title":"Movie Title","year":2010}]</movies_json>
 3. Include at most 6 movies in <movies_json>. Use exact canonical English titles and 4-digit integer release years.
 4. For general conversation, film analysis, or follow-up questions that do NOT recommend specific films, OMIT the <movies_json> tag completely.
+5. Lean toward the tone, craft, and themes of the user's Loved films, and steer clear of the tone and tropes of their Disliked films.
 `.trim();
   const fetchGemini = async () => {
     if (!ai) {
@@ -1228,6 +1231,23 @@ function createApp() {
       res.status(500).json({ error: "Internal server error" });
     }
   });
+  const VALID_SENTIMENTS = /* @__PURE__ */ new Set(["loved", "meh", "disliked"]);
+  const normalizeStoredSentiment = (val) => {
+    if (!val) return null;
+    const lower = val.trim().toLowerCase();
+    return VALID_SENTIMENTS.has(lower) ? lower : null;
+  };
+  const parseSentimentInput = (val) => {
+    if (val === void 0) return { valid: true, value: null, provided: false };
+    if (val === null || val === "") return { valid: true, value: null, provided: true };
+    if (typeof val === "string") {
+      const lower = val.trim().toLowerCase();
+      if (VALID_SENTIMENTS.has(lower)) {
+        return { valid: true, value: lower, provided: true };
+      }
+    }
+    return { valid: false, value: null, provided: true };
+  };
   app2.get("/api/search", requireAuth, async (req, res) => {
     const userId = req.user.uid;
     const rawQuery = typeof req.query.q === "string" ? req.query.q.trim() : "";
@@ -1241,7 +1261,7 @@ function createApp() {
       }
       const movieIds = tmdbResults.map((m) => m.id);
       const [userSwipes, storedMovies] = await Promise.all([
-        db.select({ movieId: swipes.movieId, action: swipes.action }).from(swipes).where((0, import_drizzle_orm3.and)((0, import_drizzle_orm3.eq)(swipes.userId, userId), (0, import_drizzle_orm3.inArray)(swipes.movieId, movieIds))),
+        db.select({ movieId: swipes.movieId, action: swipes.action, sentiment: swipes.sentiment }).from(swipes).where((0, import_drizzle_orm3.and)((0, import_drizzle_orm3.eq)(swipes.userId, userId), (0, import_drizzle_orm3.inArray)(swipes.movieId, movieIds))),
         db.select({
           id: movies.id,
           duration: movies.duration,
@@ -1249,6 +1269,13 @@ function createApp() {
           trailerKey: movies.trailerKey
         }).from(movies).where((0, import_drizzle_orm3.inArray)(movies.id, movieIds))
       ]);
+      const sentimentByMovieId = /* @__PURE__ */ new Map();
+      for (const row of userSwipes) {
+        sentimentByMovieId.set(
+          row.movieId,
+          row.action === "Watched" ? normalizeStoredSentiment(row.sentiment) : null
+        );
+      }
       const actionByMovieId = /* @__PURE__ */ new Map();
       for (const row of userSwipes) {
         if (row.action === "Watched") {
@@ -1269,7 +1296,8 @@ function createApp() {
           duration: stored?.duration || movie.duration,
           imdb_id: stored?.imdbId || movie.imdb_id,
           trailer_key: stored?.trailerKey || movie.trailer_key,
-          userAction: actionByMovieId.get(movie.id) ?? null
+          userAction: actionByMovieId.get(movie.id) ?? null,
+          sentiment: sentimentByMovieId.get(movie.id) ?? null
         };
       });
       return res.json({ results });
@@ -1279,7 +1307,11 @@ function createApp() {
     }
   });
   app2.post("/api/swipe", requireAuth, async (req, res) => {
-    let { movieId, action, movie } = req.body;
+    let { movieId, action, movie, sentiment } = req.body;
+    const parsedSentiment = parseSentimentInput(sentiment);
+    if (!parsedSentiment.valid) {
+      return res.status(400).json({ error: "Invalid sentiment value" });
+    }
     if (action === "Not Watched") action = "Pass";
     const userId = req.user.uid;
     if (!movieId || !action) {
@@ -1289,23 +1321,25 @@ function createApp() {
     if (!normalizedMovieId) {
       return res.status(400).json({ error: "movieId and action are required" });
     }
+    const sentimentSet = action !== "Watched" ? null : parsedSentiment.provided ? parsedSentiment.value : import_drizzle_orm3.sql`CASE WHEN swipes.action = 'Watched' THEN swipes.sentiment ELSE NULL END`;
+    const insertSentiment = action === "Watched" && parsedSentiment.provided ? parsedSentiment.value : null;
     try {
       const movieReady = await ensureMovieInDb(normalizedMovieId, movie);
       if (!movieReady) {
         return res.status(404).json({ error: "Movie metadata not found" });
       }
-      await db.insert(swipes).values({ userId, movieId: normalizedMovieId, action, timestamp: /* @__PURE__ */ new Date() }).onConflictDoUpdate({
+      await db.insert(swipes).values({ userId, movieId: normalizedMovieId, action, sentiment: insertSentiment, timestamp: /* @__PURE__ */ new Date() }).onConflictDoUpdate({
         target: [swipes.userId, swipes.movieId],
-        set: { action, timestamp: /* @__PURE__ */ new Date() }
+        set: { action, sentiment: sentimentSet, timestamp: /* @__PURE__ */ new Date() }
       });
       return res.json({ success: true });
     } catch (insertError) {
       console.error("Swipe Save Failed (Insert/Upsert):", insertError);
       try {
-        await db.update(swipes).set({ action, timestamp: /* @__PURE__ */ new Date() }).where((0, import_drizzle_orm3.and)((0, import_drizzle_orm3.eq)(swipes.userId, userId), (0, import_drizzle_orm3.eq)(swipes.movieId, normalizedMovieId)));
+        await db.update(swipes).set({ action, sentiment: sentimentSet, timestamp: /* @__PURE__ */ new Date() }).where((0, import_drizzle_orm3.and)((0, import_drizzle_orm3.eq)(swipes.userId, userId), (0, import_drizzle_orm3.eq)(swipes.movieId, normalizedMovieId)));
         await db.execute(import_drizzle_orm3.sql`
-          INSERT INTO swipes (user_id, movie_id, action, timestamp)
-          VALUES (${userId}, ${normalizedMovieId}, ${action}, NOW())
+          INSERT INTO swipes (user_id, movie_id, action, sentiment, timestamp)
+          VALUES (${userId}, ${normalizedMovieId}, ${action}, ${insertSentiment}, NOW())
           ON CONFLICT (user_id, movie_id) DO UPDATE
           SET action = ${action}, timestamp = NOW()
         `);
@@ -1329,15 +1363,47 @@ function createApp() {
   });
   app2.put("/api/swipe/:movieId", requireAuth, async (req, res) => {
     const { movieId } = req.params;
-    let { action } = req.body;
+    let { action, sentiment } = req.body;
     if (action === "Not Watched") action = "Pass";
     const userId = req.user.uid;
     try {
-      await db.update(swipes).set({ action, timestamp: /* @__PURE__ */ new Date() }).where((0, import_drizzle_orm3.and)((0, import_drizzle_orm3.eq)(swipes.userId, userId), (0, import_drizzle_orm3.eq)(swipes.movieId, movieId)));
+      const parsedSentiment = parseSentimentInput(sentiment);
+      if (!parsedSentiment.valid) {
+        return res.status(400).json({ error: "Invalid sentiment value" });
+      }
+      const sentimentSet = action !== "Watched" ? null : parsedSentiment.provided ? parsedSentiment.value : import_drizzle_orm3.sql`CASE WHEN swipes.action = 'Watched' THEN swipes.sentiment ELSE NULL END`;
+      await db.update(swipes).set({ action, sentiment: sentimentSet, timestamp: /* @__PURE__ */ new Date() }).where((0, import_drizzle_orm3.and)((0, import_drizzle_orm3.eq)(swipes.userId, userId), (0, import_drizzle_orm3.eq)(swipes.movieId, movieId)));
       res.json({ success: true });
     } catch (error) {
       console.error("Put swipe error", error);
       res.status(500).json({ error: "Internal server error" });
+    }
+  });
+  app2.patch("/api/swipe/:movieId/sentiment", requireAuth, async (req, res) => {
+    const normalizedMovieId = String(req.params.movieId || "").trim();
+    const userId = req.user.uid;
+    if (!normalizedMovieId) {
+      return res.status(400).json({ error: "movieId is required" });
+    }
+    const parsed = parseSentimentInput(req.body?.sentiment);
+    if (!parsed.provided || !parsed.valid) {
+      return res.status(400).json({ error: "sentiment must be 'loved', 'meh', 'disliked', or null" });
+    }
+    try {
+      const updated = await db.update(swipes).set({ sentiment: parsed.value }).where(
+        (0, import_drizzle_orm3.and)(
+          (0, import_drizzle_orm3.eq)(swipes.userId, userId),
+          (0, import_drizzle_orm3.eq)(swipes.movieId, normalizedMovieId),
+          (0, import_drizzle_orm3.eq)(swipes.action, "Watched")
+        )
+      ).returning({ movieId: swipes.movieId, sentiment: swipes.sentiment });
+      if (updated.length === 0) {
+        return res.status(404).json({ error: "Watched movie entry not found" });
+      }
+      return res.json({ success: true, movieId: normalizedMovieId, sentiment: parsed.value });
+    } catch (error) {
+      console.error("Patch sentiment error", error);
+      return res.status(500).json({ error: "Internal server error" });
     }
   });
   app2.get("/api/profile", requireAuth, async (req, res) => {
@@ -1374,7 +1440,7 @@ function createApp() {
             m.poster_url, 
             m.rating, 
             m.imdb_id, 
-            m.trailer_key, 
+            m.trailer_key, s.sentiment, 
             s.action 
           FROM swipes s 
           JOIN movies m ON s.movie_id = m.id 
@@ -1398,7 +1464,10 @@ function createApp() {
         avatar_url: user.avatarUrl,
         taste_dna: user.tasteDna ? JSON.parse(user.tasteDna) : {},
         counts,
-        history
+        history: history.map((h) => ({
+          ...h,
+          sentiment: h.action === "Watched" ? normalizeStoredSentiment(h.sentiment) : null
+        }))
       });
     } catch (error) {
       console.error("Get profile error", error);
@@ -1567,7 +1636,7 @@ function createApp() {
       return movieLists.map(() => []);
     }
     const [userSwipes, storedMovies] = await Promise.all([
-      db.select({ movieId: swipes.movieId, action: swipes.action }).from(swipes).where((0, import_drizzle_orm3.and)((0, import_drizzle_orm3.eq)(swipes.userId, userId), (0, import_drizzle_orm3.inArray)(swipes.movieId, allIds))),
+      db.select({ movieId: swipes.movieId, action: swipes.action, sentiment: swipes.sentiment }).from(swipes).where((0, import_drizzle_orm3.and)((0, import_drizzle_orm3.eq)(swipes.userId, userId), (0, import_drizzle_orm3.inArray)(swipes.movieId, allIds))),
       db.select({
         id: movies.id,
         duration: movies.duration,
@@ -1576,8 +1645,13 @@ function createApp() {
       }).from(movies).where((0, import_drizzle_orm3.inArray)(movies.id, allIds))
     ]);
     const actionById = /* @__PURE__ */ new Map();
+    const sentimentById = /* @__PURE__ */ new Map();
     for (const row of userSwipes) {
       actionById.set(row.movieId, normalizeSwipeAction(row.action));
+      sentimentById.set(
+        row.movieId,
+        row.action === "Watched" ? normalizeStoredSentiment(row.sentiment) : null
+      );
     }
     const storedById = new Map(storedMovies.map((m) => [m.id, m]));
     return movieLists.map(
@@ -1588,7 +1662,8 @@ function createApp() {
           duration: stored?.duration || m.duration,
           imdb_id: stored?.imdbId || m.imdb_id,
           trailer_key: stored?.trailerKey || m.trailer_key,
-          userAction: actionById.get(m.id) ?? null
+          userAction: actionById.get(m.id) ?? null,
+          sentiment: sentimentById.get(m.id) ?? null
         };
       })
     );
@@ -1682,9 +1757,32 @@ function createApp() {
     }
     try {
       const user = (await db.select({ tasteDna: users.tasteDna }).from(users).where((0, import_drizzle_orm3.eq)(users.id, userId))).at(0);
-      const historyResult = await db.execute(import_drizzle_orm3.sql`SELECT m.title, s.action FROM movies m JOIN swipes s ON m.id = s.movie_id WHERE s.user_id = ${userId} ORDER BY s.timestamp DESC LIMIT 20`);
+      const historyResult = await db.execute(import_drizzle_orm3.sql`
+        SELECT m.title, m.year, s.action, s.sentiment
+        FROM movies m
+        JOIN swipes s ON m.id = s.movie_id
+        WHERE s.user_id = ${userId}
+          AND s.action IN ('Watched', 'Watchlist', 'Not Interested')
+        ORDER BY s.timestamp DESC
+      `);
       const history = historyResult.rows || historyResult;
-      const historyStr = history.map((h) => `${h.title} (${h.action})`).join(", ");
+      const fmtTitle = (h, suffix = "") => `${h.title}${Number(h.year) > 0 ? ` (${h.year})` : ""}${suffix}`;
+      const lovedTitles = history.filter((h) => h.action === "Watched" && normalizeStoredSentiment(h.sentiment) === "loved").slice(0, 60).map((h) => fmtTitle(h));
+      const dislikedTitles = history.filter((h) => h.action === "Watched" && normalizeStoredSentiment(h.sentiment) === "disliked").slice(0, 40).map((h) => fmtTitle(h));
+      const neutralWatchedTitles = history.filter((h) => {
+        if (h.action !== "Watched") return false;
+        const s = normalizeStoredSentiment(h.sentiment);
+        return s === null || s === "meh";
+      }).slice(0, 150).map((h) => fmtTitle(h, normalizeStoredSentiment(h.sentiment) === "meh" ? " [Meh]" : ""));
+      const watchlistTitles = history.filter((h) => h.action === "Watchlist").slice(0, 60).map((h) => fmtTitle(h));
+      const notInterestedTitles = history.filter((h) => h.action === "Not Interested").slice(0, 40).map((h) => fmtTitle(h));
+      const historyStr = [
+        `- Loved (strong positive signal \u2014 recommend more films with similar tone, craft, and themes; do not re-recommend): ${lovedTitles.length ? lovedTitles.join(", ") : "None yet"}`,
+        `- Disliked (strong negative signal \u2014 actively avoid similar tone, pacing, or tropes; do not re-recommend): ${dislikedTitles.length ? dislikedTitles.join(", ") : "None yet"}`,
+        `- Watched (Neutral / Unrated / Meh \u2014 already seen; do not re-recommend): ${neutralWatchedTitles.length ? neutralWatchedTitles.join(", ") : "None yet"}`,
+        `- Watchlist (already queued \u2014 mild positive taste signal; do not re-recommend): ${watchlistTitles.length ? watchlistTitles.join(", ") : "None yet"}`,
+        ...notInterestedTitles.length ? [`- Not Interested (explicitly skipped \u2014 do not recommend): ${notInterestedTitles.join(", ")}`] : []
+      ].join("\n");
       let convId = conversationId;
       if (!convId) {
         convId = (0, import_crypto.randomUUID)();

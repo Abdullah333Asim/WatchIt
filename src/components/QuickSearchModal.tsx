@@ -21,6 +21,7 @@ import {
 } from "lucide-react";
 import { fetchWithUser } from "../lib/api";
 import WatchProviders from "./WatchProviders";
+import SentimentPicker, { type MovieSentiment } from "./SentimentPicker";
 
 export type QuickSearchAction = "Watched" | "Watchlist" | "Pass";
 
@@ -39,6 +40,7 @@ export interface QuickSearchMovie {
   imdb_id: string | null;
   trailer_key: string | null;
   userAction: QuickSearchAction | null;
+  sentiment?: MovieSentiment | null;
 }
 
 interface QuickSearchModalProps {
@@ -341,10 +343,28 @@ export default function QuickSearchModal({ isOpen, onClose }: QuickSearchModalPr
   const applyLocalAction = useCallback(
     (movieId: string, nextAction: QuickSearchAction | null) => {
       setResults((prev) =>
-        prev.map((m) => (m.id === movieId ? { ...m, userAction: nextAction } : m))
+        prev.map((m) =>
+          m.id === movieId
+            ? { ...m, userAction: nextAction, ...(nextAction !== "Watched" ? { sentiment: null } : {}) }
+            : m
+        )
       );
       setSelectedMovie((prev) =>
-        prev && prev.id === movieId ? { ...prev, userAction: nextAction } : prev
+        prev && prev.id === movieId
+          ? { ...prev, userAction: nextAction, ...(nextAction !== "Watched" ? { sentiment: null } : {}) }
+          : prev
+      );
+    },
+    []
+  );
+
+  const handleSentimentChange = useCallback(
+    (movieId: string, nextSentiment: MovieSentiment | null) => {
+      setResults((prev) =>
+        prev.map((m) => (m.id === movieId ? { ...m, sentiment: nextSentiment } : m))
+      );
+      setSelectedMovie((prev) =>
+        prev && prev.id === movieId ? { ...prev, sentiment: nextSentiment } : prev
       );
     },
     []
@@ -847,6 +867,14 @@ export default function QuickSearchModal({ isOpen, onClose }: QuickSearchModalPr
                         })}
                       </div>
                     </div>
+
+                    {selectedMovie.userAction === "Watched" && (
+                      <SentimentPicker
+                        movieId={selectedMovie.id}
+                        value={selectedMovie.sentiment ?? null}
+                        onChange={(next) => handleSentimentChange(selectedMovie.id, next)}
+                      />
+                    )}
 
                     {/* Synopsis */}
                     <div>

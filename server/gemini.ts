@@ -27,7 +27,7 @@ export async function getRecommendations(
   chatHistoryText: string = ""
 ) {
   const safePreferences = (preferences || "").replace(/[\r\n\t]+/g, " ").slice(0, 600);
-  const safeHistory = (history || "").replace(/[\r\n\t]+/g, " ").slice(0, 1000);
+  const safeHistory = (history || "").replace(/\r/g, "").slice(0, 12000);
   const safeQuery = (query || "").replace(/[\r\n\t]+/g, " ").slice(0, 500);
   const safeChatHistory = (chatHistoryText || "").slice(0, 2400);
 
@@ -35,7 +35,8 @@ export async function getRecommendations(
 You are WatchIt's AI cinema curator — knowledgeable, concise, and perceptive, speaking naturally like a sharp cinephile in a dark screening room.
 
 User's Taste Notes: ${safePreferences || "Not specified yet."}
-User's Recently Logged Movies (DO NOT recommend these again): ${safeHistory || "None yet."}
+User's Watch History & Taste Signals (NEVER re-recommend any film listed below):
+${safeHistory || "- None yet."}
 
 Previous Conversation:
 ${safeChatHistory || "None."}
@@ -48,6 +49,7 @@ Response Rules:
 <movies_json>[{"title":"Movie Title","year":2010}]</movies_json>
 3. Include at most 6 movies in <movies_json>. Use exact canonical English titles and 4-digit integer release years.
 4. For general conversation, film analysis, or follow-up questions that do NOT recommend specific films, OMIT the <movies_json> tag completely.
+5. Lean toward the tone, craft, and themes of the user's Loved films, and steer clear of the tone and tropes of their Disliked films.
 `.trim();
 
   const fetchGemini = async () => {

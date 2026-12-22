@@ -18,6 +18,7 @@ import {
 import Markdown from "react-markdown";
 import { fetchWithUser } from "../lib/api";
 import WatchProviders from "./WatchProviders";
+import SentimentPicker, { type MovieSentiment } from "./SentimentPicker";
 import ChatMovieCards, {
   toggleChatMovieSwipe,
   type ChatMovie,
@@ -138,17 +139,51 @@ export default function ChatView({
           const updatedMovies = msg.movies.map((m) => {
             if (m.id !== movieId) return m;
             changed = true;
-            return { ...m, userAction: nextAction };
+            return { ...m, userAction: nextAction, ...(nextAction !== "Watched" ? { sentiment: null } : {}) };
           });
           return changed ? { ...msg, movies: updatedMovies } : msg;
         })
       );
       setSelectedMovie((prev) =>
-        prev && prev.id === movieId ? { ...prev, userAction: nextAction } : prev
+        prev && prev.id === movieId
+          ? { ...prev, userAction: nextAction, ...(nextAction !== "Watched" ? { sentiment: null } : {}) }
+          : prev
       );
     },
     []
   );
+
+  const handleMovieSentimentChange = useCallback(
+    (movieId: string, nextSentiment: MovieSentiment | null) => {
+      setMessages((prev) =>
+        prev.map((msg) => {
+          if (!msg.movies || msg.movies.length === 0) return msg;
+          let changed = false;
+          const updatedMovies = msg.movies.map((m) => {
+            if (m.id !== movieId) return m;
+            changed = true;
+            return { ...m, sentiment: nextSentiment };
+          });
+          return changed ? { ...msg, movies: updatedMovies } : msg;
+        })
+      );
+      setSelectedMovie((prev) =>
+        prev && prev.id === movieId ? { ...prev, sentiment: nextSentiment } : prev
+      );
+    },
+    []
+  );
+
+  // Keep sentiment ratings synced if changed elsewhere (e.g. Quick Search or Swipe pill)
+  useEffect(() => {
+    const handleExternalSentiment = (e: Event) => {
+      const detail = (e as CustomEvent<{ movieId?: string; sentiment?: MovieSentiment | null }>).detail;
+      if (!detail?.movieId) return;
+      handleMovieSentimentChange(String(detail.movieId), detail.sentiment ?? null);
+    };
+    window.addEventListener("watchit:sentiment-updated", handleExternalSentiment);
+    return () => window.removeEventListener("watchit:sentiment-updated", handleExternalSentiment);
+  }, [handleMovieSentimentChange]);
 
   const cacheMovieTrailerKey = useCallback((movieId: string, key: string) => {
     setMessages((prev) =>
@@ -880,6 +915,14 @@ export default function ChatView({
                       })}
                     </div>
                   </div>
+
+                  {selectedMovie.userAction === "Watched" && (
+                    <SentimentPicker
+                      movieId={selectedMovie.id}
+                      value={selectedMovie.sentiment ?? null}
+                      onChange={(next) => handleMovieSentimentChange(selectedMovie.id, next)}
+                    />
+                  )}
 
                   {/* Synopsis */}
                   <div>

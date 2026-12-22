@@ -5,6 +5,7 @@ import { fetchWithUser } from "../lib/api";
 import StarRating from "./StarRating";
 import { usePageMetaOverride } from "../hooks/usePageMeta";
 import WatchProviders from "./WatchProviders";
+import SentimentPicker, { SentimentCornerBadge, type MovieSentiment } from "./SentimentPicker";
 const isPassAction = (action: string | undefined | null) => action === 'Pass' || action === 'Not Watched';
 const matchesListType = (action: string | undefined | null, type: 'Watched' | 'Watchlist' | 'Pass') => {
   if (type === 'Pass') return isPassAction(action);
@@ -21,6 +22,7 @@ interface Movie {
   poster_url: string;
   rating: number;
   action?: string;
+  sentiment?: MovieSentiment | null;
   imdb_id?: string | null;
   trailer_key?: string | null;
 }
@@ -34,6 +36,7 @@ export default function MovieListView({ listType, onBack }: { listType: 'Watched
   const [activeTrailerKey, setActiveTrailerKey] = useState<string | null>(null);
   const [isTrailerLoading, setIsTrailerLoading] = useState(false);
   const [displayLimit, setDisplayLimit] = useState(36);
+  const [sentimentFilter, setSentimentFilter] = useState<'all' | 'loved' | 'meh' | 'disliked' | 'unrated'>('all');
   const loadMoreRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -244,6 +247,15 @@ export default function MovieListView({ listType, onBack }: { listType: 'Watched
     }
   };
 
+  useEffect(() => {
+    setSentimentFilter('all');
+  }, [listType]);
+
+  const handleUpdateSentiment = (movieId: string, nextSentiment: MovieSentiment | null) => {
+    setMovies(prev => prev.map(m => m.id === movieId ? { ...m, sentiment: nextSentiment } : m));
+    setSelectedMovie(prev => prev && prev.id === movieId ? { ...prev, sentiment: nextSentiment } : prev);
+  };
+
   const uniqueGenres = useMemo(() => {
     const genres = new Set<string>();
     movies.forEach(m => {
@@ -274,8 +286,9 @@ export default function MovieListView({ listType, onBack }: { listType: 'Watched
     if (selectedGenres.length > 0) count++;
     if (minRating > 0 || maxRating < 10) count++;
     if (searchQuery.trim()) count++;
+    if (listType === 'Watched' && sentimentFilter !== 'all') count++;
     return count;
-  }, [yearFrom, yearTo, selectedGenres, minRating, maxRating, searchQuery]);
+  }, [yearFrom, yearTo, selectedGenres, minRating, maxRating, searchQuery, listType, sentimentFilter]);
 
   const clearFilters = () => {
     setYearFrom('');
@@ -284,6 +297,7 @@ export default function MovieListView({ listType, onBack }: { listType: 'Watched
     setMinRating(0);
     setMaxRating(10);
     setSearchQuery('');
+    setSentimentFilter('all');
   };
 
   const setDecadeRange = (from: number, to: number) => {
@@ -309,14 +323,21 @@ export default function MovieListView({ listType, onBack }: { listType: 'Watched
       const r = Number(m.rating) || 0;
       if (minRating > 0 && r < minRating) return false;
       if (maxRating < 10 && r > maxRating) return false;
+      if (listType === 'Watched' && sentimentFilter !== 'all') {
+        if (sentimentFilter === 'unrated') {
+          if (m.sentiment) return false;
+        } else if (m.sentiment !== sentimentFilter) {
+          return false;
+        }
+      }
       return true;
     });
-  }, [movies, yearFrom, yearTo, selectedGenres, minRating, maxRating, searchQuery]);
+  }, [movies, yearFrom, yearTo, selectedGenres, minRating, maxRating, searchQuery, listType, sentimentFilter]);
 
   // Reset display count when filters or list type change
   useEffect(() => {
     setDisplayLimit(36);
-  }, [yearFrom, yearTo, selectedGenres, minRating, maxRating, searchQuery, listType]);
+  }, [yearFrom, yearTo, selectedGenres, minRating, maxRating, searchQuery, listType, sentimentFilter]);
 
   // IntersectionObserver to incrementally load more cards as user scrolls (prevents rendering 500+ DOM nodes at once)
   useEffect(() => {
@@ -642,6 +663,40 @@ export default function MovieListView({ listType, onBack }: { listType: 'Watched
           )}
         </AnimatePresence>
 
+        {/* Sentiment Filter Strip (Watched only) */}
+        {listType === 'Watched' && (
+          <div
+            role="group"
+            aria-label="Filter watched movies by rating"
+            className="mb-4 flex items-center gap-1.5 overflow-x-auto pb-1 custom-scrollbar"
+          >
+            {([
+              { value: 'all', label: 'All' },
+              { value: 'loved', label: 'Loved' },
+              { value: 'meh', label: 'Meh' },
+              { value: 'disliked', label: 'Disliked' },
+              { value: 'unrated', label: 'Unrated' },
+            ] as const).map(opt => {
+              const active = sentimentFilter === opt.value;
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  onClick={() => setSentimentFilter(opt.value)}
+                  aria-pressed={active}
+                  className={`px-3.5 py-1.5 rounded-full text-xs whitespace-nowrap transition-all cursor-pointer focus-visible:outline-2 focus-visible:outline-white/70 focus-visible:outline-offset-2 ${
+                    active
+                      ? 'bg-white text-black font-semibold border border-white'
+                      : 'bg-white/[0.04] text-white/60 border border-white/10 hover:bg-white/[0.08] hover:text-white font-medium'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+        )}
+
         {/* Search Input */}
         <div className="relative mb-6">
           <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-white/40 pointer-events-none" />
@@ -703,6 +758,7 @@ export default function MovieListView({ listType, onBack }: { listType: 'Watched
                     alt={movie.title ? `Poster for ${movie.title}` : "Movie poster"} 
                   />
                   <div className="absolute inset-0 bg-gradient-to-t from-black via-black/30 to-transparent opacity-90 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity" />
+                  {listType === 'Watched' && <SentimentCornerBadge sentiment={movie.sentiment} />}
                   
                   <div className="absolute bottom-0 left-0 w-full p-3 translate-y-0 sm:translate-y-3 sm:group-hover:translate-y-0 transition-transform">
                     <h2 className="text-xs sm:text-sm font-bold text-white mb-1 leading-tight truncate">{movie.title}</h2>
@@ -860,6 +916,15 @@ export default function MovieListView({ listType, onBack }: { listType: 'Watched
                     </div>
 
                     {/* Where to Watch Section */}
+                                        {(listType === 'Watched' || selectedMovie.action === 'Watched') && (
+                      <SentimentPicker
+                        movieId={selectedMovie.id}
+                        value={selectedMovie.sentiment ?? null}
+                        onChange={(next) => handleUpdateSentiment(selectedMovie.id, next)}
+                        compact
+                      />
+                    )}
+
                     <WatchProviders movieId={selectedMovie.id} compact />
 
                     {/* Main Cast Section */}
