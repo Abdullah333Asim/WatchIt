@@ -5,7 +5,7 @@ import { users, movies, swipes, conversations, messages } from "./src/db/schema"
 import { eq, and, sql, desc, inArray } from "drizzle-orm";
 import { getRecommendations } from "./server/gemini";
 import { randomUUID } from "crypto";
-import { requireAuth, AuthRequest } from "./server/middleware";
+import { requireAuth, optionalAuth, AuthRequest } from "./server/middleware";
 import {
   loadPopularMovies,
   loadPopularTvShows,
@@ -108,12 +108,20 @@ export function createApp() {
         return res.status(400).json({ error: "Username already taken" });
       }
 
+      const existingHandle = (
+        await db
+          .select({ id: users.id })
+          .from(users)
+          .where(sql`LOWER(${users.username}) = LOWER(${cleanUsername})`)
+      ).at(0);
+
       const hashedPassword = await bcrypt.hash(password, 10);
       const userId = `guest_${randomUUID()}`;
       
       await db.insert(users).values({
         id: userId,
         name: cleanUsername,
+        username: !existingHandle && cleanUsername.length >= 3 && cleanUsername.length <= 24 ? cleanUsername : null,
         password: hashedPassword,
         email: `${cleanUsername}@guest.watchit.com`,
         bio: 'Guest Cinephile',
@@ -155,8 +163,8 @@ export function createApp() {
     }
   });
 
-  // API Routes
-  app.get("/api/movies/:id/reviews", requireAuth, async (req, res) => {
+  // Public read-only movie/TV metadata endpoints (also used by logged-out visitors on /u/:username)
+  app.get("/api/movies/:id/reviews", async (req, res) => {
     const { id } = req.params;
     const TMDB_API_KEY = process.env.TMDB_API_KEY;
     if (!TMDB_API_KEY) {
@@ -196,7 +204,7 @@ export function createApp() {
     }
   });
 
-  app.get("/api/movies/:id/trailer", requireAuth, async (req, res) => {
+  app.get("/api/movies/:id/trailer", async (req, res) => {
     const { id } = req.params;
     try {
       const movieRow = (await db.execute(sql`SELECT trailer_key FROM movies WHERE id = ${id}`)).rows?.[0] as any;
@@ -219,7 +227,7 @@ export function createApp() {
     }
   });
 
-  app.get("/api/movies/:id/credits", requireAuth, async (req, res) => {
+  app.get("/api/movies/:id/credits", async (req, res) => {
     const { id } = req.params;
     try {
       const data = await fetchMovieCredits(id);
@@ -230,7 +238,7 @@ export function createApp() {
     }
   });
 
-  app.get("/api/movies/:id/providers", requireAuth, async (req, res) => {
+  app.get("/api/movies/:id/providers", async (req, res) => {
     const { id } = req.params;
     const parseRegion = (val: unknown): string | null => {
       if (typeof val !== "string") return null;
@@ -264,7 +272,7 @@ export function createApp() {
     }
   });
 
-  app.get("/api/movies/:id", requireAuth, async (req, res) => {
+  app.get("/api/movies/:id", async (req, res) => {
     const { id } = req.params;
     try {
       let movieRow = (await db.execute(sql`SELECT * FROM movies WHERE id = ${id}`)).rows?.[0] as any;
@@ -455,7 +463,15 @@ export function createApp() {
   });
 
   type SwipeSentiment = "loved" | "meh" | "disliked";
+  type NormalizedSwipeAction = "Watched" | "Watchlist" | "Pass" | null;
   const VALID_SENTIMENTS = new Set<SwipeSentiment>(["loved", "meh", "disliked"]);
+
+  const normalizeSwipeAction = (action: string | null | undefined): NormalizedSwipeAction => {
+    if (action === "Watched") return "Watched";
+    if (action === "Watchlist") return "Watchlist";
+    if (action === "Pass" || action === "Not Watched") return "Pass";
+    return null;
+  };
 
   const normalizeStoredSentiment = (val: string | null | undefined): SwipeSentiment | null => {
     if (!val) return null;
@@ -694,10 +710,12 @@ export function createApp() {
         db.select({
           id: users.id,
           name: users.name,
+          username: users.username,
           email: users.email,
           bio: users.bio,
           avatarUrl: users.avatarUrl,
-          tasteDna: users.tasteDna
+          tasteDna: users.tasteDna,
+          isPublic: users.isPublic
         }).from(users).where(eq(users.id, userId)),
         db.execute(sql`
           SELECT 
@@ -745,6 +763,8 @@ export function createApp() {
       
       res.json({
         ...user,
+        username: user.username || null,
+        isPublic: Boolean(user.isPublic),
         avatar_url: user.avatarUrl,
         taste_dna: user.tasteDna ? JSON.parse(user.tasteDna) : {},
         counts,
@@ -762,17 +782,238 @@ export function createApp() {
 
   app.put("/api/profile", requireAuth, async (req, res) => {
     const userId = (req as AuthRequest).user!.uid;
-    const { name, bio, avatar_url } = req.body;
+    const { name, username, bio, avatar_url } = req.body;
     try {
-      await db.update(users).set({ name, bio, avatarUrl: avatar_url }).where(eq(users.id, userId));
-      res.json({ success: true });
-    } catch (error) {
+      const updatePayload: {
+        name?: string;
+        bio?: string;
+        avatarUrl?: string;
+        username?: string | null;
+        isPublic?: boolean;
+      } = {
+        name,
+        bio,
+        avatarUrl: avatar_url,
+      };
+
+      let normalizedUsername: string | null | undefined = undefined;
+      if (username !== undefined) {
+        const cleaned =
+          typeof username === "string" ? username.trim().replace(/^@+/, "") : "";
+        if (!cleaned) {
+          normalizedUsername = null;
+          updatePayload.username = null;
+          updatePayload.isPublic = false;
+        } else {
+          if (!/^[a-zA-Z0-9_]{3,24}$/.test(cleaned)) {
+            return res.status(400).json({
+              error: "Username must be 3-24 characters using letters, numbers, or underscores.",
+            });
+          }
+          const conflictResult = await db.execute(sql`
+            SELECT id FROM users
+            WHERE LOWER(username) = LOWER(${cleaned})
+              AND id <> ${userId}
+            LIMIT 1
+          `);
+          if (((conflictResult.rows || conflictResult) as any[]).length > 0) {
+            return res.status(409).json({ error: "That username is already taken." });
+          }
+          normalizedUsername = cleaned;
+          updatePayload.username = cleaned;
+        }
+      }
+
+      await db.update(users).set(updatePayload).where(eq(users.id, userId));
+      return res.json({
+        success: true,
+        ...(normalizedUsername !== undefined
+          ? {
+              username: normalizedUsername,
+              ...(normalizedUsername === null ? { isPublic: false } : {}),
+            }
+          : {}),
+      });
+    } catch (error: any) {
+      if (error?.code === "23505") {
+        return res.status(409).json({ error: "That username is already taken." });
+      }
       console.error("Put profile error", error);
-      res.status(500).json({ error: "Internal server error" });
+      return res.status(500).json({ error: "Internal server error" });
     }
   });
 
-  type NormalizedSwipeAction = "Watched" | "Watchlist" | "Pass" | null;
+  app.patch("/api/profile/privacy", requireAuth, async (req, res) => {
+    const userId = (req as AuthRequest).user!.uid;
+    const { isPublic } = req.body ?? {};
+    if (typeof isPublic !== "boolean") {
+      return res.status(400).json({ error: "isPublic must be a boolean." });
+    }
+    try {
+      const updated = await db
+        .update(users)
+        .set({ isPublic })
+        .where(eq(users.id, userId))
+        .returning({ isPublic: users.isPublic });
+      if (updated.length === 0) {
+        return res.status(404).json({ error: "User not found" });
+      }
+      return res.json({ success: true, isPublic: Boolean(updated[0].isPublic) });
+    } catch (error) {
+      console.error("Patch profile privacy error", error);
+      return res.status(500).json({ error: "Internal server error" });
+    }
+  });
+
+  app.get("/api/public/profile/:username", optionalAuth, async (req, res) => {
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+    res.setHeader("Pragma", "no-cache");
+    res.setHeader("Expires", "0");
+
+    const rawUsername = String(req.params.username || "").trim().replace(/^@+/, "");
+    if (!rawUsername) {
+      return res.status(404).json({ error: "This profile is private or does not exist." });
+    }
+
+    try {
+      const ownerRows = await db
+        .select({
+          id: users.id,
+          name: users.name,
+          username: users.username,
+          bio: users.bio,
+          avatarUrl: users.avatarUrl,
+          isPublic: users.isPublic,
+        })
+        .from(users)
+        .where(sql`LOWER(${users.username}) = LOWER(${rawUsername})`)
+        .limit(1);
+
+      const owner = ownerRows[0];
+      if (!owner || !owner.isPublic || !owner.username) {
+        return res.status(404).json({ error: "This profile is private or does not exist." });
+      }
+
+      const itemsResult = await db.execute(sql`
+        SELECT
+          m.id,
+          m.title,
+          m.year,
+          m.genre,
+          m.duration,
+          m.synopsis,
+          m.poster_url,
+          m.rating,
+          m.imdb_id,
+          m.trailer_key,
+          m.media_type,
+          s.action,
+          s.sentiment
+        FROM swipes s
+        JOIN movies m ON s.movie_id = m.id
+        WHERE s.user_id = ${owner.id}
+          AND s.action IN ('Watchlist', 'Watched')
+        ORDER BY s.timestamp DESC
+      `);
+
+      const rawItems = (itemsResult.rows || itemsResult) as any[];
+      const viewerId: string | null = (req as AuthRequest).user?.uid || null;
+      const isOwner = Boolean(viewerId && viewerId === owner.id);
+
+      const viewerActionMap = new Map<string, "Watched" | "Watchlist" | "Pass" | null>();
+      const viewerSentimentMap = new Map<string, SwipeSentiment | null>();
+
+      if (viewerId && !isOwner && rawItems.length > 0) {
+        const movieIds = rawItems.map((row) => String(row.id));
+        const viewerSwipes = await db
+          .select({
+            movieId: swipes.movieId,
+            action: swipes.action,
+            sentiment: swipes.sentiment,
+          })
+          .from(swipes)
+          .where(and(eq(swipes.userId, viewerId), inArray(swipes.movieId, movieIds)));
+
+        for (const vs of viewerSwipes) {
+          const normalizedAction = normalizeSwipeAction(vs.action);
+          viewerActionMap.set(vs.movieId, normalizedAction);
+          viewerSentimentMap.set(
+            vs.movieId,
+            normalizedAction === "Watched" ? normalizeStoredSentiment(vs.sentiment) : null
+          );
+        }
+      }
+
+      let watchlistCount = 0;
+      let watchedCount = 0;
+      let lovedCount = 0;
+
+      const items = rawItems.map((row) => {
+        const id = String(row.id);
+        const action = row.action === "Watched" ? "Watched" : "Watchlist";
+        const sentiment = action === "Watched" ? normalizeStoredSentiment(row.sentiment) : null;
+        if (action === "Watchlist") watchlistCount += 1;
+        if (action === "Watched") {
+          watchedCount += 1;
+          if (sentiment === "loved") lovedCount += 1;
+        }
+        const genres =
+          typeof row.genre === "string" && row.genre.trim() && row.genre.trim() !== "Unknown"
+            ? row.genre
+                .split(",")
+                .map((g: string) => g.trim())
+                .filter(Boolean)
+            : [];
+        const ratingNum = Number(row.rating);
+        const overview =
+          typeof row.synopsis === "string" && row.synopsis.trim()
+            ? row.synopsis.trim()
+            : "No synopsis available.";
+
+        return {
+          id,
+          title: row.title,
+          year: Number(row.year) || 0,
+          poster: row.poster_url || null,
+          poster_url: row.poster_url || null,
+          rating: Number.isFinite(ratingNum) ? Number(ratingNum.toFixed(1)) : 0,
+          overview,
+          synopsis: overview,
+          genres,
+          genre: genres.join(", ") || "Unknown",
+          duration: typeof row.duration === "string" ? row.duration : "",
+          imdb_id: row.imdb_id || null,
+          trailer_key: row.trailer_key || null,
+          media_type:
+            row.media_type === "tv" || id.startsWith("tv-") ? ("tv" as const) : ("movie" as const),
+          action,
+          sentiment,
+          viewerAction: viewerActionMap.get(id) ?? null,
+          viewerSentiment: viewerSentimentMap.get(id) ?? null,
+        };
+      });
+
+      return res.json({
+        profile: {
+          displayName: owner.name || owner.username,
+          username: owner.username,
+          avatar: owner.avatarUrl || null,
+          bio: owner.bio || null,
+        },
+        isOwner,
+        counts: {
+          watchlist: watchlistCount,
+          watched: watchedCount,
+          loved: lovedCount,
+        },
+        items,
+      });
+    } catch (error) {
+      console.error("Get public profile error", error);
+      return res.status(500).json({ error: "Internal server error" });
+    }
+  });
+
   type ChatMoviePayload = SearchTMDBMovie & {
     userAction: NormalizedSwipeAction;
     sentiment: SwipeSentiment | null;
@@ -788,13 +1029,6 @@ export function createApp() {
       .replace(MOVIES_JSON_TAG_RE, "")
       .replace(MALFORMED_MOVIES_TAG_RE, "")
       .trim();
-
-  const normalizeSwipeAction = (action: string | null | undefined): NormalizedSwipeAction => {
-    if (action === "Watched") return "Watched";
-    if (action === "Watchlist") return "Watchlist";
-    if (action === "Pass" || action === "Not Watched") return "Pass";
-    return null;
-  };
 
   const normalizeStoredChatMovie = (raw: any): SearchTMDBMovie | null => {
     const id = raw?.id ?? raw?.movie_id;

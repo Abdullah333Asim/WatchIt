@@ -1,14 +1,16 @@
-import { pgTable, text, integer, real, timestamp, primaryKey, index } from 'drizzle-orm/pg-core';
+import { pgTable, text, integer, real, timestamp, primaryKey, index, boolean } from 'drizzle-orm/pg-core';
 import { sql } from 'drizzle-orm';
 
 export const users = pgTable('users', {
   id: text('id').primaryKey(),
   name: text('name'),
+  username: text('username'),
   email: text('email'),
   bio: text('bio'),
   avatarUrl: text('avatar_url'),
   tasteDna: text('taste_dna'),
-  password: text('password')
+  password: text('password'),
+  isPublic: boolean('is_public').notNull().default(false)
 });
 
 export const movies = pgTable('movies', {

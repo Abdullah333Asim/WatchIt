@@ -41,3 +41,21 @@ export async function fetchWithUser(url: string, options: RequestInit = {}) {
 
   return response;
 }
+
+export async function fetchOptionalAuth(url: string, options: RequestInit = {}) {
+  let token = localStorage.getItem("guest_token") || "";
+  if (auth.currentUser) {
+    try {
+      token = await auth.currentUser.getIdToken();
+    } catch {
+      // Ignore token errors on public read routes
+    }
+  }
+
+  const headers = {
+    ...options.headers,
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+  };
+
+  return fetch(url, { ...options, headers });
+}

@@ -55,11 +55,13 @@ var import_pg_core = require("drizzle-orm/pg-core");
 var users = (0, import_pg_core.pgTable)("users", {
   id: (0, import_pg_core.text)("id").primaryKey(),
   name: (0, import_pg_core.text)("name"),
+  username: (0, import_pg_core.text)("username"),
   email: (0, import_pg_core.text)("email"),
   bio: (0, import_pg_core.text)("bio"),
   avatarUrl: (0, import_pg_core.text)("avatar_url"),
   tasteDna: (0, import_pg_core.text)("taste_dna"),
-  password: (0, import_pg_core.text)("password")
+  password: (0, import_pg_core.text)("password"),
+  isPublic: (0, import_pg_core.boolean)("is_public").notNull().default(false)
 });
 var movies = (0, import_pg_core.pgTable)("movies", {
   id: (0, import_pg_core.text)("id").primaryKey(),
@@ -314,6 +316,37 @@ var requireAuth = async (req, res, next) => {
       console.error("Error verifying Firebase ID token and custom JWT:", error, jwtError);
       return res.status(401).json({ error: "Unauthorized: Invalid token" });
     }
+  }
+};
+var optionalAuth = async (req, _res, next) => {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith("Bearer ")) {
+    return next();
+  }
+  const token = authHeader.split("Bearer ")[1]?.trim();
+  if (!token) {
+    return next();
+  }
+  try {
+    const decodedToken = await adminAuth.verifyIdToken(token);
+    req.user = decodedToken;
+    return next();
+  } catch {
+    const decodedHeader = import_jsonwebtoken.default.decode(token, { complete: true });
+    if (decodedHeader?.header?.alg !== "HS256") {
+      return next();
+    }
+    try {
+      const decodedGuest = import_jsonwebtoken.default.verify(token, JWT_SECRET, { algorithms: ["HS256"] });
+      if (decodedGuest?.uid) {
+        const userExists = (await db.select({ id: users.id }).from(users).where((0, import_drizzle_orm.eq)(users.id, decodedGuest.uid))).at(0);
+        if (userExists) {
+          req.user = decodedGuest;
+        }
+      }
+    } catch {
+    }
+    return next();
   }
 };
 
@@ -1305,11 +1338,13 @@ function createApp() {
         }
         return res.status(400).json({ error: "Username already taken" });
       }
+      const existingHandle = (await db.select({ id: users.id }).from(users).where(import_drizzle_orm3.sql`LOWER(${users.username}) = LOWER(${cleanUsername})`)).at(0);
       const hashedPassword = await import_bcryptjs.default.hash(password, 10);
       const userId = `guest_${(0, import_crypto.randomUUID)()}`;
       await db.insert(users).values({
         id: userId,
         name: cleanUsername,
+        username: !existingHandle && cleanUsername.length >= 3 && cleanUsername.length <= 24 ? cleanUsername : null,
         password: hashedPassword,
         email: `${cleanUsername}@guest.watchit.com`,
         bio: "Guest Cinephile",
@@ -1342,7 +1377,7 @@ function createApp() {
       res.status(500).json({ error: "Internal server error" });
     }
   });
-  app2.get("/api/movies/:id/reviews", requireAuth, async (req, res) => {
+  app2.get("/api/movies/:id/reviews", async (req, res) => {
     const { id } = req.params;
     const TMDB_API_KEY2 = process.env.TMDB_API_KEY;
     if (!TMDB_API_KEY2) {
@@ -1378,7 +1413,7 @@ function createApp() {
       res.json([]);
     }
   });
-  app2.get("/api/movies/:id/trailer", requireAuth, async (req, res) => {
+  app2.get("/api/movies/:id/trailer", async (req, res) => {
     const { id } = req.params;
     try {
       const movieRow = (await db.execute(import_drizzle_orm3.sql`SELECT trailer_key FROM movies WHERE id = ${id}`)).rows?.[0];
@@ -1399,7 +1434,7 @@ function createApp() {
       res.status(500).json({ error: "Internal server error" });
     }
   });
-  app2.get("/api/movies/:id/credits", requireAuth, async (req, res) => {
+  app2.get("/api/movies/:id/credits", async (req, res) => {
     const { id } = req.params;
     try {
       const data = await fetchMovieCredits(id);
@@ -1409,7 +1444,7 @@ function createApp() {
       res.json({ cast: [] });
     }
   });
-  app2.get("/api/movies/:id/providers", requireAuth, async (req, res) => {
+  app2.get("/api/movies/:id/providers", async (req, res) => {
     const { id } = req.params;
     const parseRegion = (val) => {
       if (typeof val !== "string") return null;
@@ -1438,7 +1473,7 @@ function createApp() {
       });
     }
   });
-  app2.get("/api/movies/:id", requireAuth, async (req, res) => {
+  app2.get("/api/movies/:id", async (req, res) => {
     const { id } = req.params;
     try {
       let movieRow = (await db.execute(import_drizzle_orm3.sql`SELECT * FROM movies WHERE id = ${id}`)).rows?.[0];
@@ -1585,6 +1620,12 @@ function createApp() {
     }
   });
   const VALID_SENTIMENTS = /* @__PURE__ */ new Set(["loved", "meh", "disliked"]);
+  const normalizeSwipeAction = (action) => {
+    if (action === "Watched") return "Watched";
+    if (action === "Watchlist") return "Watchlist";
+    if (action === "Pass" || action === "Not Watched") return "Pass";
+    return null;
+  };
   const normalizeStoredSentiment = (val) => {
     if (!val) return null;
     const lower = val.trim().toLowerCase();
@@ -1771,10 +1812,12 @@ function createApp() {
         db.select({
           id: users.id,
           name: users.name,
+          username: users.username,
           email: users.email,
           bio: users.bio,
           avatarUrl: users.avatarUrl,
-          tasteDna: users.tasteDna
+          tasteDna: users.tasteDna,
+          isPublic: users.isPublic
         }).from(users).where((0, import_drizzle_orm3.eq)(users.id, userId)),
         db.execute(import_drizzle_orm3.sql`
           SELECT 
@@ -1818,6 +1861,8 @@ function createApp() {
       const history = historyResult.rows || historyResult;
       res.json({
         ...user,
+        username: user.username || null,
+        isPublic: Boolean(user.isPublic),
         avatar_url: user.avatarUrl,
         taste_dna: user.tasteDna ? JSON.parse(user.tasteDna) : {},
         counts,
@@ -1834,25 +1879,195 @@ function createApp() {
   });
   app2.put("/api/profile", requireAuth, async (req, res) => {
     const userId = req.user.uid;
-    const { name, bio, avatar_url } = req.body;
+    const { name, username, bio, avatar_url } = req.body;
     try {
-      await db.update(users).set({ name, bio, avatarUrl: avatar_url }).where((0, import_drizzle_orm3.eq)(users.id, userId));
-      res.json({ success: true });
+      const updatePayload = {
+        name,
+        bio,
+        avatarUrl: avatar_url
+      };
+      let normalizedUsername = void 0;
+      if (username !== void 0) {
+        const cleaned = typeof username === "string" ? username.trim().replace(/^@+/, "") : "";
+        if (!cleaned) {
+          normalizedUsername = null;
+          updatePayload.username = null;
+          updatePayload.isPublic = false;
+        } else {
+          if (!/^[a-zA-Z0-9_]{3,24}$/.test(cleaned)) {
+            return res.status(400).json({
+              error: "Username must be 3-24 characters using letters, numbers, or underscores."
+            });
+          }
+          const conflictResult = await db.execute(import_drizzle_orm3.sql`
+            SELECT id FROM users
+            WHERE LOWER(username) = LOWER(${cleaned})
+              AND id <> ${userId}
+            LIMIT 1
+          `);
+          if ((conflictResult.rows || conflictResult).length > 0) {
+            return res.status(409).json({ error: "That username is already taken." });
+          }
+          normalizedUsername = cleaned;
+          updatePayload.username = cleaned;
+        }
+      }
+      await db.update(users).set(updatePayload).where((0, import_drizzle_orm3.eq)(users.id, userId));
+      return res.json({
+        success: true,
+        ...normalizedUsername !== void 0 ? {
+          username: normalizedUsername,
+          ...normalizedUsername === null ? { isPublic: false } : {}
+        } : {}
+      });
     } catch (error) {
+      if (error?.code === "23505") {
+        return res.status(409).json({ error: "That username is already taken." });
+      }
       console.error("Put profile error", error);
-      res.status(500).json({ error: "Internal server error" });
+      return res.status(500).json({ error: "Internal server error" });
+    }
+  });
+  app2.patch("/api/profile/privacy", requireAuth, async (req, res) => {
+    const userId = req.user.uid;
+    const { isPublic } = req.body ?? {};
+    if (typeof isPublic !== "boolean") {
+      return res.status(400).json({ error: "isPublic must be a boolean." });
+    }
+    try {
+      const updated = await db.update(users).set({ isPublic }).where((0, import_drizzle_orm3.eq)(users.id, userId)).returning({ isPublic: users.isPublic });
+      if (updated.length === 0) {
+        return res.status(404).json({ error: "User not found" });
+      }
+      return res.json({ success: true, isPublic: Boolean(updated[0].isPublic) });
+    } catch (error) {
+      console.error("Patch profile privacy error", error);
+      return res.status(500).json({ error: "Internal server error" });
+    }
+  });
+  app2.get("/api/public/profile/:username", optionalAuth, async (req, res) => {
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+    res.setHeader("Pragma", "no-cache");
+    res.setHeader("Expires", "0");
+    const rawUsername = String(req.params.username || "").trim().replace(/^@+/, "");
+    if (!rawUsername) {
+      return res.status(404).json({ error: "This profile is private or does not exist." });
+    }
+    try {
+      const ownerRows = await db.select({
+        id: users.id,
+        name: users.name,
+        username: users.username,
+        bio: users.bio,
+        avatarUrl: users.avatarUrl,
+        isPublic: users.isPublic
+      }).from(users).where(import_drizzle_orm3.sql`LOWER(${users.username}) = LOWER(${rawUsername})`).limit(1);
+      const owner = ownerRows[0];
+      if (!owner || !owner.isPublic || !owner.username) {
+        return res.status(404).json({ error: "This profile is private or does not exist." });
+      }
+      const itemsResult = await db.execute(import_drizzle_orm3.sql`
+        SELECT
+          m.id,
+          m.title,
+          m.year,
+          m.genre,
+          m.duration,
+          m.synopsis,
+          m.poster_url,
+          m.rating,
+          m.imdb_id,
+          m.trailer_key,
+          m.media_type,
+          s.action,
+          s.sentiment
+        FROM swipes s
+        JOIN movies m ON s.movie_id = m.id
+        WHERE s.user_id = ${owner.id}
+          AND s.action IN ('Watchlist', 'Watched')
+        ORDER BY s.timestamp DESC
+      `);
+      const rawItems = itemsResult.rows || itemsResult;
+      const viewerId = req.user?.uid || null;
+      const isOwner = Boolean(viewerId && viewerId === owner.id);
+      const viewerActionMap = /* @__PURE__ */ new Map();
+      const viewerSentimentMap = /* @__PURE__ */ new Map();
+      if (viewerId && !isOwner && rawItems.length > 0) {
+        const movieIds = rawItems.map((row) => String(row.id));
+        const viewerSwipes = await db.select({
+          movieId: swipes.movieId,
+          action: swipes.action,
+          sentiment: swipes.sentiment
+        }).from(swipes).where((0, import_drizzle_orm3.and)((0, import_drizzle_orm3.eq)(swipes.userId, viewerId), (0, import_drizzle_orm3.inArray)(swipes.movieId, movieIds)));
+        for (const vs of viewerSwipes) {
+          const normalizedAction = normalizeSwipeAction(vs.action);
+          viewerActionMap.set(vs.movieId, normalizedAction);
+          viewerSentimentMap.set(
+            vs.movieId,
+            normalizedAction === "Watched" ? normalizeStoredSentiment(vs.sentiment) : null
+          );
+        }
+      }
+      let watchlistCount = 0;
+      let watchedCount = 0;
+      let lovedCount = 0;
+      const items = rawItems.map((row) => {
+        const id = String(row.id);
+        const action = row.action === "Watched" ? "Watched" : "Watchlist";
+        const sentiment = action === "Watched" ? normalizeStoredSentiment(row.sentiment) : null;
+        if (action === "Watchlist") watchlistCount += 1;
+        if (action === "Watched") {
+          watchedCount += 1;
+          if (sentiment === "loved") lovedCount += 1;
+        }
+        const genres = typeof row.genre === "string" && row.genre.trim() && row.genre.trim() !== "Unknown" ? row.genre.split(",").map((g) => g.trim()).filter(Boolean) : [];
+        const ratingNum = Number(row.rating);
+        const overview = typeof row.synopsis === "string" && row.synopsis.trim() ? row.synopsis.trim() : "No synopsis available.";
+        return {
+          id,
+          title: row.title,
+          year: Number(row.year) || 0,
+          poster: row.poster_url || null,
+          poster_url: row.poster_url || null,
+          rating: Number.isFinite(ratingNum) ? Number(ratingNum.toFixed(1)) : 0,
+          overview,
+          synopsis: overview,
+          genres,
+          genre: genres.join(", ") || "Unknown",
+          duration: typeof row.duration === "string" ? row.duration : "",
+          imdb_id: row.imdb_id || null,
+          trailer_key: row.trailer_key || null,
+          media_type: row.media_type === "tv" || id.startsWith("tv-") ? "tv" : "movie",
+          action,
+          sentiment,
+          viewerAction: viewerActionMap.get(id) ?? null,
+          viewerSentiment: viewerSentimentMap.get(id) ?? null
+        };
+      });
+      return res.json({
+        profile: {
+          displayName: owner.name || owner.username,
+          username: owner.username,
+          avatar: owner.avatarUrl || null,
+          bio: owner.bio || null
+        },
+        isOwner,
+        counts: {
+          watchlist: watchlistCount,
+          watched: watchedCount,
+          loved: lovedCount
+        },
+        items
+      });
+    } catch (error) {
+      console.error("Get public profile error", error);
+      return res.status(500).json({ error: "Internal server error" });
     }
   });
   const WATCHIT_MOVIES_MARKER_RE = /\n?<!--WATCHIT_MOVIES:([\s\S]*?)-->\s*/gi;
   const MOVIES_JSON_TAG_RE = /<movies_json>([\s\S]*?)<\/movies_json>/gi;
   const MALFORMED_MOVIES_TAG_RE = /<\/?movies_json[\s\S]*$/i;
   const stripHiddenChatMarkers = (text2) => (text2 || "").replace(WATCHIT_MOVIES_MARKER_RE, "").replace(MOVIES_JSON_TAG_RE, "").replace(MALFORMED_MOVIES_TAG_RE, "").trim();
-  const normalizeSwipeAction = (action) => {
-    if (action === "Watched") return "Watched";
-    if (action === "Watchlist") return "Watchlist";
-    if (action === "Pass" || action === "Not Watched") return "Pass";
-    return null;
-  };
   const normalizeStoredChatMovie = (raw) => {
     const id = raw?.id ?? raw?.movie_id;
     const title = typeof raw?.title === "string" ? raw.title.trim() : "";

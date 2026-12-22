@@ -1,6 +1,6 @@
 import { motion, AnimatePresence, LayoutGroup, useReducedMotion } from "motion/react";
 import { MessageSquare, User, Search, Menu, Plus } from "lucide-react";
-import { useState, useEffect, ReactNode } from "react";
+import { useState, useEffect, useCallback, ReactNode } from "react";
 import { auth } from "./lib/firebase.ts";
 import { onAuthStateChanged } from "firebase/auth";
 import SwipeView from "./components/SwipeView";
@@ -9,11 +9,22 @@ import ProfileView from "./components/ProfileView";
 import MovieListView from "./components/MovieListView";
 import QuickSearchModal from "./components/QuickSearchModal";
 import LoginView from "./components/LoginView";
+import PublicProfileView from "./components/PublicProfileView";
 import SplashAnimation from "./components/SplashAnimation";
 import LogoAnimation from "./components/LogoAnimation";
 import { usePageMeta } from "./hooks/usePageMeta";
 
 type Tab = "chat" | "swipe" | "profile" | "movies";
+
+function parsePublicProfileUsername(pathname: string): string | null {
+  const match = pathname.match(/^\/u\/([^/?#]+)\/?$/i);
+  if (!match) return null;
+  try {
+    return decodeURIComponent(match[1]).trim() || null;
+  } catch {
+    return match[1].trim() || null;
+  }
+}
 
 interface HistoryState {
   tab: Tab;
@@ -26,13 +37,10 @@ interface HistoryState {
 }
 
 export default function App() {
-  const [showSplash, setShowSplash] = useState(true);
-  const [activeTab, setActiveTab] = useState<Tab>(() => {
-    const state = window.history.state as HistoryState | null;
-    return state?.tab || "swipe";
-  });
-  const [logoAnimTrigger, setLogoAnimTrigger] = useState(0);
-  const [accentColor, setAccentColor] = useState("#c9c6c5");
+  const [publicUsername, setPublicUsername] = useState<string | null>(() =>
+    parsePublicProfileUsername(window.location.pathname)
+  );
+  const [showSplash, setShowSplash] = useState(() => !parsePublicProfileUsername(window.location.pathname));
   const [isAuthenticated, setIsAuthenticated] = useState<boolean>(false);
   const [isAuthLoading, setIsAuthLoading] = useState(true);
 
@@ -50,6 +58,65 @@ export default function App() {
     });
     return unsub;
   }, []);
+
+  useEffect(() => {
+    const syncPublicRoute = () => {
+      const next = parsePublicProfileUsername(window.location.pathname);
+      setPublicUsername(next);
+      if (next) {
+        setShowSplash(false);
+      }
+    };
+    window.addEventListener("popstate", syncPublicRoute);
+    return () => window.removeEventListener("popstate", syncPublicRoute);
+  }, []);
+
+  const handleNavigateHome = useCallback(() => {
+    setShowSplash(false);
+    setPublicUsername(null);
+    if (window.location.pathname !== "/") {
+      window.history.pushState({ tab: "swipe" }, "", "/");
+    }
+  }, []);
+
+  if (publicUsername) {
+    return (
+      <PublicProfileView
+        username={publicUsername}
+        isAuthenticated={isAuthenticated}
+        isAuthLoading={isAuthLoading}
+        onNavigateHome={handleNavigateHome}
+      />
+    );
+  }
+
+  return (
+    <MainAppShell
+      isAuthenticated={isAuthenticated}
+      isAuthLoading={isAuthLoading}
+      showSplash={showSplash}
+      onSplashComplete={() => setShowSplash(false)}
+    />
+  );
+}
+
+function MainAppShell({
+  isAuthenticated,
+  isAuthLoading,
+  showSplash,
+  onSplashComplete,
+}: {
+  isAuthenticated: boolean;
+  isAuthLoading: boolean;
+  showSplash: boolean;
+  onSplashComplete: () => void;
+}) {
+  const [activeTab, setActiveTab] = useState<Tab>(() => {
+    const state = window.history.state as HistoryState | null;
+    return state?.tab || "swipe";
+  });
+  const [logoAnimTrigger, setLogoAnimTrigger] = useState(0);
+  const [accentColor, setAccentColor] = useState("#c9c6c5");
 
   const [movieListType, setMovieListType] = useState<'Watched' | 'Watchlist' | 'Pass'>(() => {
     const state = window.history.state as HistoryState | null;
@@ -214,7 +281,7 @@ export default function App() {
 
   return (
     <>
-      {showSplash && <SplashAnimation onComplete={() => setShowSplash(false)} />}
+      {showSplash && <SplashAnimation onComplete={onSplashComplete} />}
       <div 
         className="min-h-screen text-[#e5e2e1] font-sans selection:bg-white/10 overflow-x-hidden transition-colors duration-700 bg-[#0c0b0b]"
       >

@@ -64,3 +64,48 @@ export const requireAuth = async (
     }
   }
 };
+
+export const optionalAuth = async (
+  req: AuthRequest,
+  _res: Response,
+  next: NextFunction
+) => {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    return next();
+  }
+
+  const token = authHeader.split('Bearer ')[1]?.trim();
+  if (!token) {
+    return next();
+  }
+
+  try {
+    const decodedToken = await adminAuth.verifyIdToken(token);
+    req.user = decodedToken;
+    return next();
+  } catch {
+    const decodedHeader = jwt.decode(token, { complete: true }) as
+      | { header?: { alg?: string } }
+      | null;
+
+    if (decodedHeader?.header?.alg !== 'HS256') {
+      return next();
+    }
+
+    try {
+      const decodedGuest = jwt.verify(token, JWT_SECRET, { algorithms: ['HS256'] }) as any;
+      if (decodedGuest?.uid) {
+        const userExists = (
+          await db.select({ id: users.id }).from(users).where(eq(users.id, decodedGuest.uid))
+        ).at(0);
+        if (userExists) {
+          req.user = decodedGuest;
+        }
+      }
+    } catch {
+      // Ignore expired/invalid tokens for unauthenticated public routes
+    }
+    return next();
+  }
+};

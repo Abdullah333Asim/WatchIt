@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef, useId } from "react";
 import { motion, AnimatePresence } from "motion/react";
-import { ChevronRight, Play, X, Camera, Star, ExternalLink, Film, Loader2, Check, Bookmark, Trash2 } from "lucide-react";
+import { ChevronRight, Play, X, Camera, Star, ExternalLink, Film, Loader2, Check, Bookmark, Trash2, Share2, Copy } from "lucide-react";
 import { fetchWithUser } from "../lib/api";
 import { logout } from "../lib/firebase.ts";
 import { isTvMedia, getMediaType, getTmdbWebUrl, type MediaFilter } from "../lib/media";
@@ -117,11 +117,20 @@ export default function ProfileView({ onViewList, isActive = true }: { onViewLis
   }, [selectedMovie?.id]);
   
   const [editName, setEditName] = useState("");
+  const [editUsername, setEditUsername] = useState("");
   const [editBio, setEditBio] = useState("");
   const [editAvatar, setEditAvatar] = useState("");
+  const [editError, setEditError] = useState<string | null>(null);
   const [isSaving, setIsSaving] = useState(false);
+  const [isShareOpen, setIsShareOpen] = useState(false);
+  const [isTogglingPrivacy, setIsTogglingPrivacy] = useState(false);
+  const [privacyError, setPrivacyError] = useState<string | null>(null);
+  const [copiedLink, setCopiedLink] = useState(false);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const displayNameInputId = useId();
+  const usernameInputId = useId();
   const bioInputId = useId();
+  const privacySwitchLabelId = useId();
 
   const isEditingRef = useRef(isEditing);
   const profileRef = useRef(profile);
@@ -169,6 +178,7 @@ export default function ProfileView({ onViewList, isActive = true }: { onViewLis
         setProfile(data);
         if (!isEditingRef.current) {
           setEditName(data.name || "");
+          setEditUsername(data.username || "");
           setEditBio(data.bio || "");
           setEditAvatar(data.avatar_url || "");
         }
@@ -233,8 +243,10 @@ export default function ProfileView({ onViewList, isActive = true }: { onViewLis
       const hasEditing = !!event.state?.profileEditing;
       if (isEditingRef.current && !hasEditing) {
         setIsEditing(false);
+        setEditError(null);
         if (profileRef.current) {
           setEditName(profileRef.current.name || "");
+          setEditUsername(profileRef.current.username || "");
           setEditBio(profileRef.current.bio || "");
           setEditAvatar(profileRef.current.avatar_url || "");
         }
@@ -253,17 +265,26 @@ export default function ProfileView({ onViewList, isActive = true }: { onViewLis
   }, []);
 
   const handleStartEdit = () => {
+    setEditError(null);
+    if (profile) {
+      setEditName(profile.name || "");
+      setEditUsername(profile.username || "");
+      setEditBio(profile.bio || "");
+      setEditAvatar(profile.avatar_url || "");
+    }
     setIsEditing(true);
     window.history.pushState({ ...window.history.state, profileEditing: true }, '');
   };
 
   const handleCancelEdit = () => {
+    setEditError(null);
     if (window.history.state?.profileEditing) {
       window.history.back();
     } else {
       setIsEditing(false);
       if (profile) {
         setEditName(profile.name || "");
+        setEditUsername(profile.username || "");
         setEditBio(profile.bio || "");
         setEditAvatar(profile.avatar_url || "");
       }
@@ -272,6 +293,12 @@ export default function ProfileView({ onViewList, isActive = true }: { onViewLis
 
   const handleSave = async () => {
     if (isSaving) return;
+    setEditError(null);
+    const trimmedUsername = editUsername.trim().replace(/^@+/, "");
+    if (trimmedUsername && !/^[a-zA-Z0-9_]{3,24}$/.test(trimmedUsername)) {
+      setEditError("Username must be 3-24 characters using letters, numbers, or underscores.");
+      return;
+    }
     setIsSaving(true);
     try {
       const res = await fetchWithUser('/api/profile', {
@@ -279,22 +306,91 @@ export default function ProfileView({ onViewList, isActive = true }: { onViewLis
         headers: {
           'Content-Type': 'application/json'
         },
-        body: JSON.stringify({ name: editName, bio: editBio, avatar_url: editAvatar })
+        body: JSON.stringify({
+          name: editName,
+          username: trimmedUsername,
+          bio: editBio,
+          avatar_url: editAvatar
+        })
       });
+      const data = await res.json().catch(() => ({}));
       if (res.ok) {
-        setProfile({ ...profile, name: editName, bio: editBio, avatar_url: editAvatar });
+        setProfile((prev: any) => prev ? ({
+          ...prev,
+          name: editName,
+          username: data.username !== undefined ? data.username : (trimmedUsername || null),
+          isPublic: data.isPublic !== undefined ? data.isPublic : prev.isPublic,
+          bio: editBio,
+          avatar_url: editAvatar
+        }) : prev);
         if (window.history.state?.profileEditing) {
           window.history.back();
         } else {
           setIsEditing(false);
         }
+      } else {
+        setEditError(data?.error || "Could not save profile changes.");
       }
     } catch (e) {
       console.error(e);
+      setEditError("Could not save profile changes. Please try again.");
     } finally {
       setIsSaving(false);
     }
   };
+
+  const handleTogglePrivacy = async () => {
+    if (!profile?.username || isTogglingPrivacy) return;
+    const prevValue = Boolean(profile.isPublic);
+    const nextValue = !prevValue;
+    setPrivacyError(null);
+    setIsTogglingPrivacy(true);
+    setProfile((prev: any) => (prev ? { ...prev, isPublic: nextValue } : prev));
+    try {
+      const res = await fetchWithUser('/api/profile/privacy', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ isPublic: nextValue }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data?.error || "Failed to update sharing settings.");
+      }
+      setProfile((prev: any) => (prev ? { ...prev, isPublic: Boolean(data.isPublic) } : prev));
+    } catch (err: any) {
+      setProfile((prev: any) => (prev ? { ...prev, isPublic: prevValue } : prev));
+      setPrivacyError(err?.message || "Failed to update sharing settings.");
+    } finally {
+      setIsTogglingPrivacy(false);
+    }
+  };
+
+  const handleCopyShareLink = async (url: string) => {
+    try {
+      await navigator.clipboard.writeText(url);
+    } catch {
+      const textarea = document.createElement("textarea");
+      textarea.value = url;
+      textarea.style.position = "fixed";
+      textarea.style.opacity = "0";
+      document.body.appendChild(textarea);
+      textarea.select();
+      document.execCommand("copy");
+      document.body.removeChild(textarea);
+    }
+    setCopiedLink(true);
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = setTimeout(() => {
+      setCopiedLink(false);
+      copyTimerRef.current = null;
+    }, 2000);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   const handleSelectMovie = (movie: any) => {
     setSelectedMovie(movie);
@@ -310,19 +406,21 @@ export default function ProfileView({ onViewList, isActive = true }: { onViewLis
   };
 
   useEffect(() => {
-    if (!selectedMovie && !activeTrailerKey) return;
+    if (!selectedMovie && !activeTrailerKey && !isShareOpen) return;
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         if (activeTrailerKey) {
           setActiveTrailerKey(null);
         } else if (selectedMovie) {
           handleCloseMovie();
+        } else if (isShareOpen) {
+          setIsShareOpen(false);
         }
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [selectedMovie, activeTrailerKey]);
+  }, [selectedMovie, activeTrailerKey, isShareOpen]);
 
   const handleAvatarUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -693,6 +791,36 @@ export default function ProfileView({ onViewList, isActive = true }: { onViewLis
                 </div>
                 <div>
                   <label
+                    htmlFor={usernameInputId}
+                    className="text-xs font-medium text-white/50 mb-1 block"
+                  >
+                    Username
+                  </label>
+                  <div className="flex items-center rounded-[12px] bg-white/[0.06] border border-white/15 focus-within:border-white/45 focus-within:bg-white/[0.09] transition-colors px-3">
+                    <span className="text-sm text-white/40 select-none" aria-hidden="true">@</span>
+                    <input
+                      id={usernameInputId}
+                      type="text"
+                      value={editUsername}
+                      onChange={e => {
+                        setEditError(null);
+                        setEditUsername(e.target.value.replace(/^@+/, ""));
+                      }}
+                      disabled={isSaving}
+                      autoCapitalize="none"
+                      autoCorrect="off"
+                      spellCheck={false}
+                      maxLength={24}
+                      className="w-full py-2 pl-1 bg-transparent text-sm text-white placeholder:text-white/30 focus:outline-none disabled:opacity-50"
+                      placeholder="your_handle"
+                    />
+                  </div>
+                  <p className="text-[11px] text-white/35 mt-1">
+                    Used for your shareable <span className="text-white/55">/u/username</span> link.
+                  </p>
+                </div>
+                <div>
+                  <label
                     htmlFor={bioInputId}
                     className="text-xs font-medium text-white/50 mb-1 block"
                   >
@@ -708,6 +836,11 @@ export default function ProfileView({ onViewList, isActive = true }: { onViewLis
                     placeholder="Short bio or taste note"
                   />
                 </div>
+                {editError && (
+                  <p role="alert" className="text-xs text-red-400">
+                    {editError}
+                  </p>
+                )}
                 <div className="flex items-center gap-2 pt-1">
                   <button
                     type="button"
@@ -736,8 +869,13 @@ export default function ProfileView({ onViewList, isActive = true }: { onViewLis
                 <h1 className="text-2xl md:text-[28px] font-display font-semibold tracking-tight text-white truncate">
                   {profile.name}
                 </h1>
+                {profile.username && (
+                  <p className="text-xs font-medium text-white/45 mt-0.5 truncate">
+                    @{profile.username}
+                  </p>
+                )}
                 {profile.bio && (
-                  <p className="text-white/50 text-sm mt-0.5 mb-3.5 line-clamp-2">{profile.bio}</p>
+                  <p className="text-white/50 text-sm mt-1 mb-3.5 line-clamp-2">{profile.bio}</p>
                 )}
                 {!profile.bio && <div className="mb-3" />}
 
@@ -748,6 +886,18 @@ export default function ProfileView({ onViewList, isActive = true }: { onViewLis
                     className="px-3 py-1 rounded-full text-xs font-medium bg-white/[0.06] hover:bg-white/12 border border-white/10 text-white/80 hover:text-white transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-white/70 focus-visible:outline-offset-2"
                   >
                     Edit Profile
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPrivacyError(null);
+                      setCopiedLink(false);
+                      setIsShareOpen(true);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium bg-white/[0.06] hover:bg-white/12 border border-white/10 text-white/80 hover:text-white transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-white/70 focus-visible:outline-offset-2"
+                  >
+                    <Share2 className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Share</span>
                   </button>
                   <button
                     type="button"
@@ -1083,6 +1233,202 @@ export default function ProfileView({ onViewList, isActive = true }: { onViewLis
 
                   {/* 6. Where to Watch */}
                   <WatchProviders movieId={selectedMovie.id} compact monochrome />
+                </div>
+              </motion.div>
+            </div>
+          );
+        })()}
+      </AnimatePresence>
+
+      {/* Share Public Profile Modal */}
+      <AnimatePresence>
+        {isShareOpen && (() => {
+          const hasUsername = Boolean(profile.username && String(profile.username).trim());
+          const cleanHandle = hasUsername ? String(profile.username).trim() : "";
+          const sharePath = cleanHandle ? `/u/${encodeURIComponent(cleanHandle)}` : "";
+          const shareUrl =
+            sharePath && typeof window !== "undefined"
+              ? `${window.location.origin}${sharePath}`
+              : "";
+          const canNativeShare =
+            typeof navigator !== "undefined" && typeof navigator.share === "function";
+          const isPublic = Boolean(profile.isPublic);
+
+          return (
+            <div
+              className="fixed inset-0 z-[60] flex items-center justify-center p-4"
+              role="dialog"
+              aria-modal="true"
+              aria-label="Share profile"
+            >
+              <motion.div
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                exit={{ opacity: 0 }}
+                transition={{ duration: 0.16 }}
+                className="absolute inset-0 bg-black/75"
+                onClick={() => setIsShareOpen(false)}
+              />
+              <motion.div
+                initial={{ opacity: 0, scale: 0.96, y: 10 }}
+                animate={{ opacity: 1, scale: 1, y: 0 }}
+                exit={{ opacity: 0, scale: 0.96, y: 10 }}
+                transition={{ type: "tween", duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+                onClick={(e) => e.stopPropagation()}
+                className="relative bg-[#141313] border border-white/10 rounded-[16px] max-w-md w-full p-6 z-[60] shadow-2xl"
+              >
+                <div className="flex items-center justify-between gap-3 mb-5">
+                  <h2 className="text-lg font-display font-semibold text-white tracking-tight">
+                    Share Profile
+                  </h2>
+                  <button
+                    type="button"
+                    onClick={() => setIsShareOpen(false)}
+                    aria-label="Close share modal"
+                    className="p-1.5 rounded-full text-white/45 hover:text-white hover:bg-white/[0.08] transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-white/70"
+                  >
+                    <X className="w-4 h-4" aria-hidden="true" />
+                  </button>
+                </div>
+
+                {/* Public Sharing Toggle Row */}
+                <div className="flex items-start justify-between gap-4">
+                  <div className="space-y-1 min-w-0">
+                    <span
+                      id={privacySwitchLabelId}
+                      className="block text-sm font-medium text-white"
+                    >
+                      Public Watchlist &amp; Profile
+                    </span>
+                    <p className="text-xs text-white/50 leading-relaxed">
+                      Anyone with this link can view your Watchlist, Loved titles, and Watched history.
+                    </p>
+                  </div>
+
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={isPublic}
+                    aria-labelledby={privacySwitchLabelId}
+                    disabled={!hasUsername || isTogglingPrivacy}
+                    onClick={handleTogglePrivacy}
+                    className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border transition-colors focus-visible:outline-2 focus-visible:outline-white/70 focus-visible:outline-offset-2 ${
+                      !hasUsername || isTogglingPrivacy
+                        ? "opacity-40 cursor-not-allowed bg-white/10 border-white/10"
+                        : isPublic
+                        ? "bg-white border-white cursor-pointer"
+                        : "bg-white/15 border-white/15 hover:bg-white/20 cursor-pointer"
+                    }`}
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={`inline-block h-4 w-4 rounded-full transition-transform duration-200 ${
+                        isPublic
+                          ? "translate-x-5.5 bg-[#0c0b0b]"
+                          : "translate-x-1 bg-white"
+                      }`}
+                    />
+                  </button>
+                </div>
+
+                {privacyError && (
+                  <p role="alert" className="text-xs text-red-400 mt-3">
+                    {privacyError}
+                  </p>
+                )}
+
+                {/* Username Guard or Share Link Box */}
+                <div className="border-t border-white/[0.08] pt-4 mt-4">
+                  {!hasUsername ? (
+                    <div className="rounded-[12px] bg-white/[0.04] border border-white/10 p-4 space-y-3">
+                      <p className="text-xs text-white/65 leading-relaxed">
+                        Set a username in <span className="text-white font-medium">Edit Profile</span> first to unlock your public WatchIt link.
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsShareOpen(false);
+                          handleStartEdit();
+                        }}
+                        className="rounded-[10px] bg-white text-black font-semibold text-xs px-4 py-2 hover:bg-white/90 transition-colors cursor-pointer active:scale-95 focus-visible:outline-2 focus-visible:outline-white/70 focus-visible:outline-offset-2"
+                      >
+                        Set Username
+                      </button>
+                    </div>
+                  ) : isPublic ? (
+                    <div className="space-y-3">
+                      <div className="flex items-center gap-2">
+                        <div className="flex-1 min-w-0 bg-black/40 border border-white/10 rounded-[10px] px-3 py-2 flex items-center justify-between gap-2">
+                          <input
+                            type="text"
+                            readOnly
+                            value={shareUrl}
+                            aria-label="Public profile link"
+                            onFocus={(e) => e.currentTarget.select()}
+                            className="w-full min-w-0 bg-transparent text-xs text-white/80 font-mono focus:outline-none truncate"
+                          />
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleCopyShareLink(shareUrl)}
+                          className="inline-flex items-center gap-1.5 rounded-[10px] bg-white text-black font-semibold text-xs px-4 py-2 hover:bg-white/90 transition-colors shrink-0 cursor-pointer active:scale-95 focus-visible:outline-2 focus-visible:outline-white/70 focus-visible:outline-offset-2"
+                        >
+                          {copiedLink ? (
+                            <>
+                              <Check className="w-3.5 h-3.5" aria-hidden="true" />
+                              <span>Copied</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                              <span>Copy Link</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-3">
+                        <a
+                          href={sharePath}
+                          onClick={(e) => {
+                            if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && e.button === 0) {
+                              e.preventDefault();
+                              setIsShareOpen(false);
+                              window.history.pushState({}, "", sharePath);
+                              window.dispatchEvent(new PopStateEvent("popstate"));
+                            }
+                          }}
+                          className="inline-flex items-center gap-1.5 rounded-[10px] py-1 text-xs font-medium text-white/55 hover:text-white transition-colors no-underline focus-visible:outline-2 focus-visible:outline-white/70"
+                        >
+                          <span>Open Preview</span>
+                          <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
+                        </a>
+
+                        {canNativeShare && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              navigator
+                                .share({
+                                  title: `${profile.name || cleanHandle} | WatchIt`,
+                                  text: `Check out ${profile.name || cleanHandle}'s watchlist on WatchIt`,
+                                  url: shareUrl,
+                                })
+                                .catch(() => {});
+                            }}
+                            className="inline-flex items-center gap-1.5 rounded-[10px] px-3 py-1.5 bg-white/[0.06] hover:bg-white/12 border border-white/10 text-xs font-medium text-white/80 hover:text-white transition-colors cursor-pointer active:scale-95 focus-visible:outline-2 focus-visible:outline-white/70"
+                          >
+                            <Share2 className="w-3.5 h-3.5" aria-hidden="true" />
+                            <span>Share</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ) : (
+                    <p className="text-xs text-white/40">
+                      Your profile is currently private. Turn on public sharing above to activate your link.
+                    </p>
+                  )}
                 </div>
               </motion.div>
             </div>
