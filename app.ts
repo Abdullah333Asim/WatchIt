@@ -170,12 +170,23 @@ export function createApp() {
       const resp = await fetch(`https://api.themoviedb.org/3/${mediaType}/${encodeURIComponent(tmdbId)}/reviews?api_key=${TMDB_API_KEY}&language=en-US&page=1`);
       if (!resp.ok) return res.json([]);
       const data = await resp.json();
-      if (data.results && data.results.length > 0) {
-        const shortReviews = data.results.filter((r: any) => r.content && r.content.length <= 250);
-        const reviews = shortReviews.slice(0, 2).map((r: any) => ({
-          author: r.author,
-          content: r.content
-        }));
+      if (data.results && Array.isArray(data.results) && data.results.length > 0) {
+        const validReviews = data.results.filter(
+          (r: any) => typeof r?.content === "string" && r.content.trim().length > 0
+        );
+        const reviews = validReviews.slice(0, 3).map((r: any) => {
+          const rawRating = r?.author_details?.rating;
+          const rating =
+            typeof rawRating === "number" && Number.isFinite(rawRating) && rawRating > 0
+              ? Number(rawRating)
+              : null;
+          return {
+            id: String(r.id || r.author || Math.random()),
+            author: String(r.author || r.author_details?.name || r.author_details?.username || "Anonymous").trim(),
+            content: r.content.trim(),
+            rating,
+          };
+        });
         return res.json(reviews);
       }
       res.json([]);

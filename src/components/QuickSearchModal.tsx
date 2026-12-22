@@ -20,8 +20,9 @@ import {
   Loader2,
 } from "lucide-react";
 import { fetchWithUser } from "../lib/api";
-import { isTvMedia, getMediaType, type MediaType, type MediaFilter } from "../lib/media";
+import { isTvMedia, getMediaType, getTmdbWebUrl, type MediaType, type MediaFilter } from "../lib/media";
 import WatchProviders from "./WatchProviders";
+import UserReviews from "./UserReviews";
 import SentimentPicker, { type MovieSentiment } from "./SentimentPicker";
 
 export type QuickSearchAction = "Watched" | "Watchlist" | "Pass";
@@ -497,7 +498,7 @@ export default function QuickSearchModal({ isOpen, onClose }: QuickSearchModalPr
     <AnimatePresence>
       {isOpen && (
         <div
-          className="fixed inset-0 z-[110] flex items-start justify-center pt-[10vh] sm:pt-[14vh] px-3 sm:px-4"
+          className="fixed inset-0 z-[70] flex items-start justify-center pt-[10vh] sm:pt-[14vh] px-3 sm:px-4"
           role="dialog"
           aria-modal="true"
           aria-label="Quick search movies and TV shows"
@@ -808,10 +809,10 @@ export default function QuickSearchModal({ isOpen, onClose }: QuickSearchModalPr
                   </div>
 
                   {/* Detail Scrollable Body */}
-                  <div className="p-5 overflow-y-auto flex-1 custom-scrollbar space-y-5">
-                    {/* Hero Poster + Metadata */}
-                    <div className="flex gap-4">
-                      <div className="w-24 sm:w-28 aspect-[2/3] rounded-[12px] overflow-hidden bg-white/[0.04] border border-white/10 shrink-0 flex items-center justify-center shadow-lg">
+                  <div className="p-5 pb-8 overflow-y-auto flex-1 custom-scrollbar space-y-5">
+                    {/* 1. Header: Poster, Title, Metadata, /10 Rating Badge, Left-Aligned CTAs */}
+                    <div className="flex flex-col sm:flex-row gap-4">
+                      <div className="w-24 sm:w-28 aspect-[2/3] rounded-[12px] overflow-hidden bg-white/[0.04] ring-1 ring-white/10 shrink-0 flex items-center justify-center shadow-lg">
                         {selectedMovie.poster_url ? (
                           <img
                             src={selectedMovie.poster_url}
@@ -824,133 +825,167 @@ export default function QuickSearchModal({ isOpen, onClose }: QuickSearchModalPr
                       </div>
 
                       <div className="flex-1 min-w-0 flex flex-col">
-                        <h2 className="text-lg sm:text-xl font-display font-semibold text-white leading-snug">
+                        <h2 className="text-lg sm:text-xl font-display font-semibold text-white leading-snug no-underline">
                           {selectedMovie.title}
                         </h2>
 
-                        <div className="flex flex-wrap items-center gap-1.5 mt-2 text-xs text-white/55">
+                        <div className="flex flex-wrap items-center gap-2 mt-2 text-xs text-white/60">
                           {isTvMedia(selectedMovie) && (
-                            <span className="text-[10px] font-medium uppercase tracking-wider px-1.5 py-0.5 rounded bg-white/10 text-white/70">
+                            <span className="text-[10px] font-medium uppercase tracking-wider px-1.5 py-0.5 rounded bg-white/10 text-white/75">
                               TV
                             </span>
                           )}
-                          {selectedMovie.year > 0 && (
-                            <span className="px-2.5 py-0.5 rounded-full bg-white/[0.04] border border-white/10">
-                              {selectedMovie.year}
-                            </span>
-                          )}
+                          {selectedMovie.year > 0 && <span>{selectedMovie.year}</span>}
                           {resolvedDuration && (
-                            <span className="px-2.5 py-0.5 rounded-full bg-white/[0.04] border border-white/10">
-                              {resolvedDuration}
-                            </span>
+                            <>
+                              {selectedMovie.year > 0 && (
+                                <span className="text-white/25" aria-hidden="true">·</span>
+                              )}
+                              <span>{resolvedDuration}</span>
+                            </>
                           )}
                           {selectedMovie.rating > 0 && (
-                            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full border border-[#F5C518]/25 bg-[#F5C518]/[0.08] text-[#F5C518] font-medium">
+                            <span className="bg-white/[0.08] border border-white/10 rounded-[8px] px-2.5 py-1 text-sm font-semibold text-white inline-flex items-center gap-1.5 tabular-nums ml-0.5">
                               <Star
-                                className="w-3 h-3 text-[#F5C518] fill-[#F5C518]"
+                                className="w-3.5 h-3.5 text-[#F5C518] fill-[#F5C518]"
                                 aria-hidden="true"
                               />
-                              {selectedMovie.rating.toFixed(1)}
+                              <span>{selectedMovie.rating.toFixed(1)}</span>
+                              <span className="text-white/45 font-normal text-xs">/ 10</span>
                             </span>
                           )}
                         </div>
 
                         {selectedMovie.genre && selectedMovie.genre !== "Unknown" && (
-                          <p className="text-xs text-white/40 mt-2 truncate">
-                            {selectedMovie.genre}
-                          </p>
+                          <div className="flex flex-wrap gap-1.5 mt-2.5">
+                            {selectedMovie.genre
+                              .split(",")
+                              .map((g) => g.trim())
+                              .filter(Boolean)
+                              .slice(0, 4)
+                              .map((g) => (
+                                <span
+                                  key={g}
+                                  className="px-2.5 py-0.5 rounded-full bg-white/[0.05] border border-white/10 text-[11px] font-medium text-white/70"
+                                >
+                                  {g}
+                                </span>
+                              ))}
+                          </div>
                         )}
 
-                        {/* Trailer + IMDb Links */}
-                        <div className="flex flex-wrap items-center gap-2 mt-auto pt-3">
+                        {/* Left-Aligned Trailer + IMDb CTAs */}
+                        <div className="flex flex-wrap items-center justify-start gap-2.5 mt-4">
                           {trailerKey ? (
                             <button
                               type="button"
                               onClick={() => setActiveTrailerKey(trailerKey)}
-                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold bg-white text-black hover:bg-white/90 transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-white/70 focus-visible:outline-offset-2"
+                              className="bg-[#E50914] hover:bg-[#f6121d] text-white font-semibold rounded-[8px] px-4 py-2 text-sm inline-flex items-center gap-2 transition-colors cursor-pointer active:scale-[0.98] focus-visible:outline-2 focus-visible:outline-white/70 focus-visible:outline-offset-2"
                             >
-                              <Play className="w-3 h-3 fill-current" aria-hidden="true" />
+                              <Play className="w-3.5 h-3.5 fill-current" aria-hidden="true" />
                               Watch Trailer
                             </button>
                           ) : isTrailerLoading ? (
-                            <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium bg-white/[0.04] text-white/40 border border-white/10">
-                              <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                            <span className="bg-white/[0.05] border border-white/10 text-white/45 font-medium rounded-[8px] px-4 py-2 text-sm inline-flex items-center gap-2">
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
                               Trailer
                             </span>
                           ) : null}
 
-                          {resolvedImdbId && (
+                          {resolvedImdbId ? (
                             <a
                               href={`https://www.imdb.com/title/${resolvedImdbId}/`}
                               target="_blank"
                               rel="noopener noreferrer"
-                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs bg-[#F5C518]/15 text-[#F5C518] border border-[#F5C518]/30 hover:bg-[#F5C518] hover:text-black font-semibold transition-colors focus-visible:outline-2 focus-visible:outline-white/70 focus-visible:outline-offset-2"
+                              className="bg-[#F5C518] hover:bg-[#e5b614] text-black font-bold rounded-[8px] px-4 py-2 text-sm inline-flex items-center gap-1.5 transition-colors no-underline focus-visible:outline-2 focus-visible:outline-white/70 focus-visible:outline-offset-2"
                             >
                               IMDb
-                              <ExternalLink className="w-3 h-3" aria-hidden="true" />
+                              <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
+                            </a>
+                          ) : (
+                            <a
+                              href={getTmdbWebUrl(selectedMovie)}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="bg-white/[0.08] hover:bg-white/[0.14] border border-white/10 text-white font-semibold rounded-[8px] px-4 py-2 text-sm inline-flex items-center gap-1.5 transition-colors no-underline focus-visible:outline-2 focus-visible:outline-white/70 focus-visible:outline-offset-2"
+                            >
+                              TMDb
+                              <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
                             </a>
                           )}
                         </div>
                       </div>
                     </div>
 
-                    {/* Log Status Actions */}
-                    <div>
-                      <h3 className="text-[11px] font-medium uppercase tracking-widest text-white/40 mb-2.5">
-                        {isTvMedia(selectedMovie) ? "Log Series" : "Log Film"}
-                      </h3>
-                      <div className="flex flex-wrap items-center gap-2">
-                        {ACTION_BUTTONS.map(({ action, label, icon: Icon }) => {
-                          const active = selectedMovie.userAction === action;
-                          return (
-                            <button
-                              key={action}
-                              type="button"
-                              onClick={() => handleToggleAction(selectedMovie, action)}
-                              aria-pressed={active}
-                              className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full text-xs border transition-all cursor-pointer active:scale-95 focus-visible:outline-2 focus-visible:outline-white/70 focus-visible:outline-offset-2 ${
-                                active
-                                  ? "bg-white text-black font-semibold border-white"
-                                  : "bg-white/[0.05] text-white/65 border-white/10 hover:bg-white/10 hover:text-white font-medium"
-                              }`}
-                            >
-                              <Icon className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                              {label}
-                            </button>
-                          );
-                        })}
+                    {/* 2. List Actions + Sentiment */}
+                    <div className="pt-4 border-t border-white/10 space-y-4">
+                      <div>
+                        <h3 className="text-[11px] font-medium uppercase tracking-widest text-white/40 mb-2.5">
+                          {isTvMedia(selectedMovie) ? "Log Series" : "Log Film"}
+                        </h3>
+                        <div className="flex flex-wrap items-center gap-2">
+                          {ACTION_BUTTONS.map(({ action, label, icon: Icon }) => {
+                            const active = selectedMovie.userAction === action;
+                            return (
+                              <button
+                                key={action}
+                                type="button"
+                                onClick={() => handleToggleAction(selectedMovie, action)}
+                                aria-pressed={active}
+                                className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full text-xs border transition-all cursor-pointer active:scale-95 focus-visible:outline-2 focus-visible:outline-white/70 focus-visible:outline-offset-2 ${
+                                  active
+                                    ? "bg-white text-black font-semibold border-white"
+                                    : "bg-white/[0.05] text-white/65 border-white/10 hover:bg-white/10 hover:text-white font-medium"
+                                }`}
+                              >
+                                <Icon className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                                {label}
+                              </button>
+                            );
+                          })}
+                        </div>
                       </div>
+
+                      {selectedMovie.userAction === "Watched" && (
+                        <SentimentPicker
+                          movieId={selectedMovie.id}
+                          value={selectedMovie.sentiment ?? null}
+                          onChange={(next) => handleSentimentChange(selectedMovie.id, next)}
+                        />
+                      )}
                     </div>
 
-                    {selectedMovie.userAction === "Watched" && (
-                      <SentimentPicker
-                        movieId={selectedMovie.id}
-                        value={selectedMovie.sentiment ?? null}
-                        onChange={(next) => handleSentimentChange(selectedMovie.id, next)}
-                      />
-                    )}
-
-                    {/* Synopsis */}
-                    <div>
+                    {/* 3. Synopsis */}
+                    <div className="pt-4 border-t border-white/10">
                       <h3 className="text-[11px] font-medium uppercase tracking-widest text-white/40 mb-2">
                         Synopsis
                       </h3>
                       <p className="text-sm text-white/75 leading-relaxed">{resolvedSynopsis}</p>
                     </div>
 
-                    {/* Cast (when available) */}
+                    {/* 4. Main Cast */}
                     {detailExtra.cast && detailExtra.cast.length > 0 && (
-                      <div>
-                        <h3 className="text-[11px] font-medium uppercase tracking-widest text-white/40 mb-1.5">
-                          Starring
+                      <div className="pt-4 border-t border-white/10 space-y-2.5">
+                        <h3 className="text-[11px] font-medium uppercase tracking-widest text-white/40">
+                          Main Cast
                         </h3>
-                        <p className="text-xs text-white/60 leading-relaxed">
-                          {detailExtra.cast.join(" · ")}
-                        </p>
+                        <div className="flex flex-wrap gap-1.5">
+                          {detailExtra.cast.map((actor, idx) => (
+                            <span
+                              key={idx}
+                              className="px-2.5 py-1 rounded-[8px] text-xs font-medium text-white/80 bg-white/[0.05] border border-white/[0.08]"
+                            >
+                              {actor}
+                            </span>
+                          ))}
+                        </div>
                       </div>
                     )}
 
-                    {/* Streaming Providers */}
+                    {/* 5. User Reviews */}
+                    <UserReviews movieId={selectedMovie.id} />
+
+                    {/* 6. Where to Watch */}
                     <WatchProviders movieId={selectedMovie.id} compact monochrome />
                   </div>
                 </motion.div>
@@ -965,7 +1000,7 @@ export default function QuickSearchModal({ isOpen, onClose }: QuickSearchModalPr
                 initial={{ opacity: 0 }}
                 animate={{ opacity: 1 }}
                 exit={{ opacity: 0 }}
-                className="fixed inset-0 z-[130] flex items-center justify-center p-4 sm:p-6 bg-black/90 backdrop-blur-md"
+                className="fixed inset-0 z-[90] flex items-center justify-center p-4 sm:p-6 bg-black/90 backdrop-blur-md"
                 onClick={(e) => {
                   e.stopPropagation();
                   setActiveTrailerKey(null);

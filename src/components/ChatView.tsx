@@ -2,7 +2,6 @@ import { useState, useRef, useEffect, useCallback } from "react";
 import { motion, AnimatePresence } from "motion/react";
 import {
   ArrowUp,
-  Menu,
   Plus,
   MessageSquare,
   X,
@@ -17,8 +16,9 @@ import {
 } from "lucide-react";
 import Markdown from "react-markdown";
 import { fetchWithUser } from "../lib/api";
-import { isTvMedia } from "../lib/media";
+import { isTvMedia, getTmdbWebUrl } from "../lib/media";
 import WatchProviders from "./WatchProviders";
+import UserReviews from "./UserReviews";
 import SentimentPicker, { type MovieSentiment } from "./SentimentPicker";
 import ChatMovieCards, {
   toggleChatMovieSwipe,
@@ -48,6 +48,13 @@ const DETAIL_ACTION_BUTTONS: {
   { action: "Watched", label: "Watched", icon: Check },
   { action: "Pass", label: "Not Watched", icon: X },
 ];
+
+const STARTER_PROMPTS = [
+  "Based on what I loved",
+  "Pick from my Watchlist",
+  "Under 2 hours tonight",
+  "Dark sci-fi TV series",
+] as const;
 
 const cleanVisibleChatText = (raw: string): string =>
   (raw || "")
@@ -223,9 +230,9 @@ export default function ChatView({
     return () => window.removeEventListener("watchit:swipe-saved", handleExternalSwipe);
   }, [handleMovieActionChange]);
 
-  // Escape key closes trailer modal first, then movie details modal
+  // Escape key closes trailer modal first, then movie details modal, then chat history drawer
   useEffect(() => {
-    if (!trailerModal && !selectedMovie) return;
+    if (!trailerModal && !selectedMovie && !isSidebarOpen) return;
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         if (trailerModal) {
@@ -233,12 +240,14 @@ export default function ChatView({
           setTrailerModal(null);
         } else if (selectedMovie) {
           setSelectedMovie(null);
+        } else if (isSidebarOpen) {
+          closeSidebar();
         }
       }
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [trailerModal, selectedMovie]);
+  }, [trailerModal, selectedMovie, isSidebarOpen]);
 
   // Fetch trailer + credits/IMDb metadata when inspecting a movie in the details modal
   useEffect(() => {
@@ -424,10 +433,27 @@ export default function ChatView({
     }
   };
 
-  const openSidebar = () => {
+  const openSidebar = useCallback(() => {
     setIsSidebarOpen(true);
     window.history.pushState({ ...window.history.state, chatSidebar: true }, "");
-  };
+  }, []);
+
+  const startNewChatRef = useRef(startNewChat);
+  useEffect(() => {
+    startNewChatRef.current = startNewChat;
+  });
+
+  // Wire top-left App header buttons (Chat History + New Chat) directly to ChatView
+  useEffect(() => {
+    const onOpenSidebar = () => openSidebar();
+    const onNewChat = () => startNewChatRef.current();
+    window.addEventListener("watchit:chat-open-sidebar", onOpenSidebar);
+    window.addEventListener("watchit:chat-new", onNewChat);
+    return () => {
+      window.removeEventListener("watchit:chat-open-sidebar", onOpenSidebar);
+      window.removeEventListener("watchit:chat-new", onNewChat);
+    };
+  }, [openSidebar]);
 
   const closeSidebar = () => {
     if (window.history.state?.chatSidebar) {
@@ -476,10 +502,11 @@ export default function ChatView({
     }
   };
 
-  const handleSend = async () => {
-    if (!input.trim() || loading) return;
+  const handleSend = async (overrideQuery?: string) => {
+    const raw = typeof overrideQuery === "string" ? overrideQuery : input;
+    const userMsg = raw.trim();
+    if (!userMsg || loading) return;
 
-    const userMsg = input.trim();
     setInput("");
 
     if (!currentConversationId && messages.length === 0) {
@@ -542,51 +569,83 @@ export default function ChatView({
     "No synopsis available.";
   const resolvedDetailImdbId = detailExtra.imdb_id || selectedMovie?.imdb_id || null;
   const selectedPosterSrc = selectedMovie?.poster_url || selectedMovie?.poster || null;
+  const hasActiveText = input.trim().length > 0 && !loading;
+
+  const composerBar = (
+    <div className="bg-[#141313] border border-white/15 focus-within:border-white/30 shadow-xl rounded-full p-1.5 pl-4 flex items-center transition-all">
+      <input
+        value={input}
+        onChange={(e) => setInput(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+            e.preventDefault();
+            handleSend();
+          }
+        }}
+        className="flex-grow bg-transparent border-none text-white placeholder:text-white/40 focus:ring-0 px-2 h-10 outline-none text-sm sm:text-base"
+        placeholder="Ask WatchIt"
+        type="text"
+      />
+      <button
+        type="button"
+        onClick={() => handleSend()}
+        disabled={!hasActiveText}
+        aria-label="Send message"
+        className={`p-2 rounded-full w-10 h-10 flex items-center justify-center mr-0.5 transition-all ${
+          hasActiveText
+            ? "bg-white text-black hover:bg-white/90 shadow-lg cursor-pointer active:scale-95"
+            : "bg-white/[0.06] border border-white/10 text-white/30 cursor-not-allowed"
+        }`}
+      >
+        <ArrowUp className="w-5 h-5" aria-hidden="true" />
+      </button>
+    </div>
+  );
 
   return (
     <div className="h-[calc(100dvh-160px-env(safe-area-inset-top)-env(safe-area-inset-bottom))] md:h-[calc(100dvh-168px)] flex flex-col relative w-full">
-      {/* Top Bar Navigation */}
-      <div className="w-full flex justify-between px-6 pt-4 z-20 shrink-0 md:fixed md:top-16 md:left-0 md:w-auto md:flex-col md:gap-2 md:pt-4 md:pl-6 pointer-events-none md:[&>*]:pointer-events-auto">
-        <button
-          type="button"
-          onClick={openSidebar}
-          aria-label="Open chat history"
-          className="pointer-events-auto glass-panel p-2 flex items-center gap-2 rounded-xl text-white/60 hover:text-white transition-colors cursor-pointer"
-        >
-          <Menu className="w-5 h-5" aria-hidden="true" />
-        </button>
-        <button
-          type="button"
-          onClick={startNewChat}
-          aria-label="Start new chat"
-          className="pointer-events-auto glass-panel p-2 flex items-center gap-2 rounded-xl text-white/60 hover:text-white transition-colors cursor-pointer"
-        >
-          <Plus className="w-5 h-5" aria-hidden="true" />
-        </button>
-      </div>
+      <h1 className="sr-only">AI Movie and TV Assistant Chat</h1>
 
       <div className="w-full flex flex-col relative flex-grow overflow-hidden">
-        <div
-          className={`flex-grow overflow-y-auto pb-36 sm:pb-40 custom-scrollbar w-full ${
-            messages.length === 0
-              ? "flex flex-col items-center justify-center -mt-16 md:mt-0"
-              : "pt-4"
-          }`}
-        >
-          <h1 className="sr-only">AI Movie Assistant Chat</h1>
-          <div
-            className={`max-w-2xl mx-auto w-full px-6 flex flex-col ${
-              messages.length === 0 ? "items-center justify-center" : "space-y-6"
-            }`}
-          >
-            {messages.length === 0 ? (
-              <div className="flex flex-col items-center text-center">
-                <h1 className="text-2xl md:text-3xl font-sans font-normal text-[#c9c6c5] tracking-tight mb-2 shadow-sm drop-shadow">
-                  What are we watching today?
-                </h1>
+        {messages.length === 0 ? (
+          /* Cohesive Centered Empty State */
+          <div className="flex-1 flex flex-col items-center justify-center max-w-2xl mx-auto w-full px-4 pb-20">
+            <motion.div
+              initial={{ opacity: 0, y: 8 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: 0.25 }}
+              className="w-full flex flex-col items-center text-center"
+            >
+              <h2 className="text-2xl sm:text-3xl font-display font-semibold text-white tracking-tight mb-6">
+                What are we watching today?
+              </h2>
+
+              <div className="w-full">{composerBar}</div>
+
+              <div
+                role="group"
+                aria-label="Suggested prompts"
+                className="mt-4 flex flex-wrap items-center justify-center gap-2"
+              >
+                {STARTER_PROMPTS.map((prompt) => (
+                  <button
+                    key={prompt}
+                    type="button"
+                    disabled={loading}
+                    onClick={() => handleSend(prompt)}
+                    className="px-3.5 py-1.5 rounded-full text-xs font-medium bg-white/[0.04] hover:bg-white/[0.1] border border-white/10 text-white/65 hover:text-white transition-all cursor-pointer active:scale-95 disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-white/70 focus-visible:outline-offset-2"
+                  >
+                    {prompt}
+                  </button>
+                ))}
               </div>
-            ) : (
-              <>
+            </motion.div>
+          </div>
+        ) : (
+          <>
+            {/* Active Conversation Stream */}
+            <div className="flex-grow overflow-y-auto pt-4 pb-36 sm:pb-40 custom-scrollbar w-full">
+              <div className="max-w-2xl mx-auto w-full px-6 flex flex-col space-y-6">
                 {messages.map((msg, i) => (
                   <motion.div
                     key={msg.id ?? i}
@@ -599,8 +658,8 @@ export default function ChatView({
                     <div
                       className={`${
                         msg.role === "user"
-                          ? "max-w-[85%] md:max-w-[75%] bg-[#2b2a2a] text-white rounded-2xl rounded-br-sm shadow-xl px-4 py-2"
-                          : "w-full max-w-full md:max-w-[95%] glass-panel text-[#e5e2e1] rounded-2xl rounded-bl-sm border-white/10 p-4"
+                          ? "max-w-[85%] md:max-w-[75%] bg-[#222121] border border-white/10 text-white rounded-2xl rounded-br-sm shadow-xl px-4 py-2.5"
+                          : "w-full max-w-full md:max-w-[95%] bg-[#141313]/85 backdrop-blur-xl text-[#e5e2e1] rounded-2xl rounded-bl-sm border border-white/10 p-4"
                       }`}
                     >
                       <MessageContent content={msg.content} />
@@ -624,61 +683,37 @@ export default function ChatView({
                     animate={{ opacity: 1 }}
                     className="flex justify-start"
                   >
-                    <div className="glass-panel p-4 rounded-2xl rounded-bl-sm border-white/10 flex gap-2">
+                    <div className="bg-[#141313]/85 backdrop-blur-xl p-4 rounded-2xl rounded-bl-sm border border-white/10 flex gap-2">
                       <span
-                        className="w-2 h-2 bg-[#c9c6c5] rounded-full animate-bounce"
+                        className="w-2 h-2 bg-white/50 rounded-full animate-bounce"
                         style={{ animationDelay: "0ms" }}
                       />
                       <span
-                        className="w-2 h-2 bg-[#c9c6c5] rounded-full animate-bounce"
+                        className="w-2 h-2 bg-white/50 rounded-full animate-bounce"
                         style={{ animationDelay: "150ms" }}
                       />
                       <span
-                        className="w-2 h-2 bg-[#c9c6c5] rounded-full animate-bounce"
+                        className="w-2 h-2 bg-white/50 rounded-full animate-bounce"
                         style={{ animationDelay: "300ms" }}
                       />
                     </div>
                   </motion.div>
                 )}
-              </>
-            )}
-            <div ref={chatEndRef} className="h-4 shrink-0" />
-          </div>
-        </div>
-
-        {/* Floating Input */}
-        <div className="fixed bottom-[calc(5.5rem+env(safe-area-inset-bottom))] md:bottom-[6.5rem] left-0 w-full px-4 sm:px-6 flex justify-center z-40">
-          <div className="w-full max-w-2xl relative">
-            <div className="bg-[#1a1a1a]/80 backdrop-blur-3xl rounded-full p-1.5 pl-4 flex items-center border border-white/10 focus-within:border-white/30 focus-within:bg-[#2b2a2a]/90 transition-all shadow-2xl">
-              <input
-                value={input}
-                onChange={(e) => setInput(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && !e.nativeEvent.isComposing && e.keyCode !== 229) {
-                    e.preventDefault();
-                    handleSend();
-                  }
-                }}
-                className="flex-grow bg-transparent border-none text-white placeholder:text-white/40 focus:ring-0 px-2 h-10 outline-none text-base"
-                placeholder="Ask WatchIt"
-                type="text"
-              />
-              <button
-                type="button"
-                onClick={handleSend}
-                disabled={!input.trim() || loading}
-                aria-label="Send message"
-                className={`p-2 rounded-full w-10 h-10 flex items-center justify-center mr-0.5 transition-all cursor-pointer ${
-                  input.trim() && !loading
-                    ? "bg-white text-black hover:bg-gray-200 shadow-lg"
-                    : "bg-[#2b2a2a] text-white/30 cursor-not-allowed"
-                }`}
-              >
-                <ArrowUp className="w-5 h-5" aria-hidden="true" />
-              </button>
+                <div ref={chatEndRef} className="h-4 shrink-0" />
+              </div>
             </div>
-          </div>
-        </div>
+
+            {/* Smoothly Docked Bottom Composer */}
+            <motion.div
+              initial={{ opacity: 0, y: 12 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
+              className="fixed bottom-[calc(5.5rem+env(safe-area-inset-bottom))] md:bottom-[6.5rem] left-0 w-full px-4 sm:px-6 flex justify-center z-30"
+            >
+              <div className="w-full max-w-2xl relative">{composerBar}</div>
+            </motion.div>
+          </>
+        )}
 
         {/* Sidebar for Chat History */}
         <AnimatePresence>
@@ -688,70 +723,93 @@ export default function ChatView({
                 initial={{ opacity: 0 }}
                 animate={{ opacity: 1 }}
                 exit={{ opacity: 0 }}
+                transition={{ duration: 0.18 }}
                 onClick={closeSidebar}
-                className="fixed inset-0 bg-black/60 backdrop-blur-sm z-[60]"
+                className="fixed inset-0 bg-black/60 backdrop-blur-[2px] z-40"
               />
-              <motion.div
+              <motion.aside
+                role="dialog"
+                aria-modal="true"
+                aria-label="Chat history"
                 initial={{ x: "-100%" }}
                 animate={{ x: 0 }}
                 exit={{ x: "-100%" }}
-                transition={{ type: "spring", damping: 25, stiffness: 200 }}
-                className="fixed top-0 left-0 w-72 h-full bg-[#111111] border-r border-white/5 z-[65] shadow-2xl flex flex-col p-4"
+                transition={{ type: "spring", damping: 28, stiffness: 260 }}
+                className="fixed top-0 left-0 w-[280px] sm:w-[300px] h-full bg-[#111010]/95 backdrop-blur-xl border-r border-white/10 z-50 shadow-2xl flex flex-col"
               >
-                <div className="flex items-center mb-6 shrink-0 pt-2">
+                {/* Drawer Header */}
+                <div className="px-4 py-4 pt-[calc(1rem+env(safe-area-inset-top))] border-b border-white/[0.07] flex items-center justify-between shrink-0">
+                  <h2 className="text-sm font-semibold text-white tracking-tight">Chats</h2>
                   <button
                     type="button"
                     onClick={closeSidebar}
                     aria-label="Close chat history"
-                    className="p-2 text-white/60 hover:text-white hover:bg-white/10 rounded-full transition-colors cursor-pointer"
+                    className="w-8 h-8 rounded-full flex items-center justify-center text-white/50 hover:text-white hover:bg-white/[0.08] transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-white/70"
                   >
-                    <Menu className="w-5 h-5" aria-hidden="true" />
+                    <X className="w-4 h-4" aria-hidden="true" />
                   </button>
                 </div>
 
-                <button
-                  type="button"
-                  onClick={startNewChat}
-                  className="flex shrink-0 items-center gap-3 w-fit text-left px-4 py-2.5 rounded-full bg-[#222] hover:bg-[#333] text-white text-sm font-medium mb-8 transition-colors cursor-pointer"
-                >
-                  <Plus className="w-4 h-4" aria-hidden="true" /> New chat
-                </button>
-
-                <div className="flex-1 overflow-y-auto space-y-1 custom-scrollbar pb-[calc(5rem+env(safe-area-inset-bottom))]">
-                  <div className="text-xs font-semibold text-white/40 mb-3 px-4">Recent</div>
-                  {conversations.map((c) => (
-                    <div
-                      key={c.id}
-                      className={`group w-full px-3 py-1.5 rounded-full flex items-center justify-between transition-colors ${
-                        c.id === currentConversationId
-                          ? "bg-[#2b2a2a] text-white"
-                          : "text-white/70 hover:bg-white/5 hover:text-white"
-                      }`}
-                    >
-                      <button
-                        type="button"
-                        onClick={() => loadConversation(c.id)}
-                        className="flex-1 min-w-0 flex items-center gap-3 text-left py-1 pl-1 cursor-pointer"
-                      >
-                        <MessageSquare className="w-4 h-4 shrink-0 opacity-70" aria-hidden="true" />
-                        <span className="text-sm font-normal truncate">{c.title}</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={(e) => handleDeleteChat(e, c.id)}
-                        title="Delete chat"
-                        aria-label={`Delete chat: ${c.title}`}
-                        className="p-1.5 rounded-full opacity-60 sm:opacity-0 group-hover:opacity-100 hover:bg-white/10 hover:text-red-400 text-white/40 transition-all shrink-0 ml-1 cursor-pointer focus:opacity-100"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
-                      </button>
-                    </div>
-                  ))}
-                  {conversations.length === 0 && (
-                    <p className="text-sm text-white/40 px-4 mt-2">No recent chats.</p>
-                  )}
+                {/* Full-Width New Chat CTA */}
+                <div className="px-3 pt-3 pb-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={startNewChat}
+                    className="w-full flex items-center justify-center gap-2 py-2.5 px-3.5 rounded-[12px] bg-white/[0.08] hover:bg-white/[0.14] border border-white/10 text-sm font-medium text-white transition-colors cursor-pointer active:scale-[0.99] focus-visible:outline-2 focus-visible:outline-white/70"
+                  >
+                    <Plus className="w-4 h-4 shrink-0" aria-hidden="true" />
+                    New chat
+                  </button>
                 </div>
-              </motion.div>
+
+                {/* Conversation List */}
+                <div className="flex-1 overflow-y-auto px-3 pb-[calc(1.5rem+env(safe-area-inset-bottom))] custom-scrollbar">
+                  <div className="text-[11px] font-medium uppercase tracking-wider text-white/35 px-3 pt-3 pb-1.5">
+                    Recent
+                  </div>
+                  <div className="space-y-1">
+                    {conversations.map((c) => {
+                      const isActiveConvo = c.id === currentConversationId;
+                      return (
+                        <div
+                          key={c.id}
+                          className={`group w-full px-3 py-2.5 rounded-[12px] text-sm flex items-center gap-2.5 transition-colors ${
+                            isActiveConvo
+                              ? "bg-white/[0.1] text-white font-medium"
+                              : "text-white/65 hover:bg-white/[0.05] hover:text-white"
+                          }`}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => loadConversation(c.id)}
+                            className="flex-1 min-w-0 flex items-center gap-2.5 text-left cursor-pointer focus-visible:outline-2 focus-visible:outline-white/70 rounded"
+                          >
+                            <MessageSquare
+                              className={`w-4 h-4 shrink-0 ${
+                                isActiveConvo ? "text-white/80" : "text-white/40 group-hover:text-white/65"
+                              }`}
+                              aria-hidden="true"
+                            />
+                            <span className="truncate">{c.title}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={(e) => handleDeleteChat(e, c.id)}
+                            title="Delete chat"
+                            aria-label={`Delete chat: ${c.title}`}
+                            className="p-1.5 -mr-1 rounded-full opacity-55 sm:opacity-0 group-hover:opacity-100 focus:opacity-100 hover:bg-white/10 hover:text-red-400 text-white/40 transition-all shrink-0 cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                          </button>
+                        </div>
+                      );
+                    })}
+                    {conversations.length === 0 && (
+                      <p className="text-xs text-white/40 px-3 py-2">No recent chats yet.</p>
+                    )}
+                  </div>
+                </div>
+              </motion.aside>
             </>
           )}
         </AnimatePresence>
@@ -760,7 +818,7 @@ export default function ChatView({
         <AnimatePresence>
           {selectedMovie && (
             <div
-              className="fixed inset-0 z-[105] flex items-center justify-center p-4"
+              className="fixed inset-0 z-[60] flex items-center justify-center p-4"
               role="dialog"
               aria-modal="true"
               aria-label={selectedMovie.title}
@@ -771,7 +829,7 @@ export default function ChatView({
                 exit={{ opacity: 0 }}
                 transition={{ duration: 0.16 }}
                 onClick={() => setSelectedMovie(null)}
-                className="absolute inset-0 bg-black/75 backdrop-blur-sm"
+                className="absolute inset-0 bg-black/80 backdrop-blur-sm"
               />
               <motion.div
                 initial={{ opacity: 0, y: 12, scale: 0.98 }}
@@ -779,7 +837,7 @@ export default function ChatView({
                 exit={{ opacity: 0, y: 10, scale: 0.98 }}
                 transition={{ type: "spring", stiffness: 420, damping: 34 }}
                 onClick={(e) => e.stopPropagation()}
-                className="relative z-10 max-w-xl w-full bg-[#141313] border border-white/10 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[84dvh] overscroll-contain"
+                className="relative z-10 max-w-xl w-full bg-[#141313] border border-white/10 rounded-[16px] shadow-2xl overflow-hidden flex flex-col max-h-[85dvh] overscroll-contain"
               >
                 <button
                   type="button"
@@ -790,10 +848,10 @@ export default function ChatView({
                   <X className="w-4 h-4" aria-hidden="true" />
                 </button>
 
-                <div className="p-5 overflow-y-auto flex-1 custom-scrollbar space-y-5">
-                  {/* Hero Poster + Metadata */}
-                  <div className="flex gap-4 pr-7">
-                    <div className="w-24 sm:w-28 aspect-[2/3] rounded-[12px] overflow-hidden bg-white/[0.04] border border-white/10 shrink-0 flex items-center justify-center shadow-lg">
+                <div className="p-5 sm:p-6 pb-8 overflow-y-auto flex-1 custom-scrollbar space-y-5">
+                  {/* 1. Header: Poster, Title, Metadata, /10 Rating Badge, Left-Aligned CTAs */}
+                  <div className="flex flex-col sm:flex-row gap-4 pr-6">
+                    <div className="w-24 sm:w-28 aspect-[2/3] rounded-[12px] overflow-hidden bg-white/[0.04] ring-1 ring-white/10 shrink-0 flex items-center justify-center shadow-lg">
                       {selectedPosterSrc ? (
                         <img
                           src={selectedPosterSrc}
@@ -806,45 +864,57 @@ export default function ChatView({
                     </div>
 
                     <div className="flex-1 min-w-0 flex flex-col">
-                      <h2 className="text-lg sm:text-xl font-display font-semibold text-white leading-snug">
+                      <h2 className="text-lg sm:text-xl font-display font-semibold text-white leading-snug no-underline">
                         {selectedMovie.title}
                       </h2>
 
-                      <div className="flex flex-wrap items-center gap-1.5 mt-2 text-xs text-white/55">
+                      <div className="flex flex-wrap items-center gap-2 mt-2 text-xs text-white/60">
                         {isTvMedia(selectedMovie) && (
-                          <span className="text-[10px] font-medium uppercase tracking-wider px-1.5 py-0.5 rounded bg-white/10 text-white/70">
+                          <span className="text-[10px] font-medium uppercase tracking-wider px-1.5 py-0.5 rounded bg-white/10 text-white/75">
                             TV
                           </span>
                         )}
-                        {selectedMovie.year > 0 && (
-                          <span className="px-2.5 py-0.5 rounded-full bg-white/[0.04] border border-white/10">
-                            {selectedMovie.year}
-                          </span>
-                        )}
+                        {selectedMovie.year > 0 && <span>{selectedMovie.year}</span>}
                         {resolvedDetailDuration && (
-                          <span className="px-2.5 py-0.5 rounded-full bg-white/[0.04] border border-white/10">
-                            {resolvedDetailDuration}
-                          </span>
+                          <>
+                            {selectedMovie.year > 0 && (
+                              <span className="text-white/25" aria-hidden="true">·</span>
+                            )}
+                            <span>{resolvedDetailDuration}</span>
+                          </>
                         )}
                         {selectedMovie.rating > 0 && (
-                          <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full border border-[#F5C518]/25 bg-[#F5C518]/[0.08] text-[#F5C518] font-medium">
+                          <span className="bg-white/[0.08] border border-white/10 rounded-[8px] px-2.5 py-1 text-sm font-semibold text-white inline-flex items-center gap-1.5 tabular-nums ml-0.5">
                             <Star
-                              className="w-3 h-3 text-[#F5C518] fill-[#F5C518]"
+                              className="w-3.5 h-3.5 text-[#F5C518] fill-[#F5C518]"
                               aria-hidden="true"
                             />
-                            {selectedMovie.rating.toFixed(1)}
+                            <span>{selectedMovie.rating.toFixed(1)}</span>
+                            <span className="text-white/45 font-normal text-xs">/ 10</span>
                           </span>
                         )}
                       </div>
 
                       {selectedMovie.genre && selectedMovie.genre !== "Unknown" && (
-                        <p className="text-xs text-white/40 mt-2 truncate">
-                          {selectedMovie.genre}
-                        </p>
+                        <div className="flex flex-wrap gap-1.5 mt-2.5">
+                          {selectedMovie.genre
+                            .split(",")
+                            .map((g) => g.trim())
+                            .filter(Boolean)
+                            .slice(0, 4)
+                            .map((g) => (
+                              <span
+                                key={g}
+                                className="px-2.5 py-0.5 rounded-full bg-white/[0.05] border border-white/10 text-[11px] font-medium text-white/70"
+                              >
+                                {g}
+                              </span>
+                            ))}
+                        </div>
                       )}
 
-                      {/* Trailer + IMDb Actions */}
-                      <div className="flex flex-wrap items-center gap-2 mt-auto pt-3">
+                      {/* Left-Aligned Trailer + IMDb CTAs */}
+                      <div className="flex flex-wrap items-center justify-start gap-2.5 mt-4">
                         {detailTrailerKey ? (
                           <button
                             type="button"
@@ -855,83 +925,95 @@ export default function ChatView({
                                 loading: false,
                               })
                             }
-                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold bg-white text-black hover:bg-white/90 transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-white/70 focus-visible:outline-offset-2"
+                            className="bg-[#E50914] hover:bg-[#f6121d] text-white font-semibold rounded-[8px] px-4 py-2 text-sm inline-flex items-center gap-2 transition-colors cursor-pointer active:scale-[0.98] focus-visible:outline-2 focus-visible:outline-white/70 focus-visible:outline-offset-2"
                           >
-                            <Play className="w-3 h-3 fill-current" aria-hidden="true" />
+                            <Play className="w-3.5 h-3.5 fill-current" aria-hidden="true" />
                             Watch Trailer
                           </button>
                         ) : isDetailTrailerLoading ? (
-                          <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium bg-white/[0.04] text-white/40 border border-white/10">
-                            <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                          <span className="bg-white/[0.05] border border-white/10 text-white/45 font-medium rounded-[8px] px-4 py-2 text-sm inline-flex items-center gap-2">
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
                             Trailer
                           </span>
                         ) : null}
 
-                        {resolvedDetailImdbId && (
+                        {resolvedDetailImdbId ? (
                           <a
                             href={`https://www.imdb.com/title/${resolvedDetailImdbId}/`}
                             target="_blank"
                             rel="noopener noreferrer"
-                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs bg-[#F5C518]/15 text-[#F5C518] border border-[#F5C518]/30 hover:bg-[#F5C518] hover:text-black font-semibold transition-colors focus-visible:outline-2 focus-visible:outline-white/70 focus-visible:outline-offset-2"
+                            className="bg-[#F5C518] hover:bg-[#e5b614] text-black font-bold rounded-[8px] px-4 py-2 text-sm inline-flex items-center gap-1.5 transition-colors no-underline focus-visible:outline-2 focus-visible:outline-white/70 focus-visible:outline-offset-2"
                           >
                             IMDb
-                            <ExternalLink className="w-3 h-3" aria-hidden="true" />
+                            <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
+                          </a>
+                        ) : (
+                          <a
+                            href={getTmdbWebUrl(selectedMovie)}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="bg-white/[0.08] hover:bg-white/[0.14] border border-white/10 text-white font-semibold rounded-[8px] px-4 py-2 text-sm inline-flex items-center gap-1.5 transition-colors no-underline focus-visible:outline-2 focus-visible:outline-white/70 focus-visible:outline-offset-2"
+                          >
+                            TMDb
+                            <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
                           </a>
                         )}
                       </div>
                     </div>
                   </div>
 
-                  {/* Watchlist / Watched / Not Watched */}
-                  <div>
-                    <h3 className="text-[11px] font-medium uppercase tracking-widest text-white/40 mb-2.5">
-                      {isTvMedia(selectedMovie) ? "Log Series" : "Log Film"}
-                    </h3>
-                    <div className="flex flex-wrap items-center gap-2">
-                      {DETAIL_ACTION_BUTTONS.map(({ action, label, icon: Icon }) => {
-                        const active = selectedMovie.userAction === action;
-                        return (
-                          <button
-                            key={action}
-                            type="button"
-                            onClick={() =>
-                              toggleChatMovieSwipe(
-                                selectedMovie,
-                                action,
-                                handleMovieActionChange,
-                                {
-                                  duration: resolvedDetailDuration,
-                                  synopsis: resolvedDetailSynopsis,
-                                  imdb_id: resolvedDetailImdbId,
-                                  trailer_key: detailTrailerKey,
-                                }
-                              )
-                            }
-                            aria-pressed={active}
-                            className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full text-xs border transition-all cursor-pointer active:scale-95 focus-visible:outline-2 focus-visible:outline-white/70 focus-visible:outline-offset-2 ${
-                              active
-                                ? "bg-white text-black font-semibold border-white"
-                                : "bg-white/[0.05] text-white/65 border-white/10 hover:bg-white/10 hover:text-white font-medium"
-                            }`}
-                          >
-                            <Icon className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                            {label}
-                          </button>
-                        );
-                      })}
+                  {/* 2. List Actions + Sentiment */}
+                  <div className="pt-4 border-t border-white/10 space-y-4">
+                    <div>
+                      <h3 className="text-[11px] font-medium uppercase tracking-widest text-white/40 mb-2.5">
+                        {isTvMedia(selectedMovie) ? "Log Series" : "Log Film"}
+                      </h3>
+                      <div className="flex flex-wrap items-center gap-2">
+                        {DETAIL_ACTION_BUTTONS.map(({ action, label, icon: Icon }) => {
+                          const active = selectedMovie.userAction === action;
+                          return (
+                            <button
+                              key={action}
+                              type="button"
+                              onClick={() =>
+                                toggleChatMovieSwipe(
+                                  selectedMovie,
+                                  action,
+                                  handleMovieActionChange,
+                                  {
+                                    duration: resolvedDetailDuration,
+                                    synopsis: resolvedDetailSynopsis,
+                                    imdb_id: resolvedDetailImdbId,
+                                    trailer_key: detailTrailerKey,
+                                  }
+                                )
+                              }
+                              aria-pressed={active}
+                              className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full text-xs border transition-all cursor-pointer active:scale-95 focus-visible:outline-2 focus-visible:outline-white/70 focus-visible:outline-offset-2 ${
+                                active
+                                  ? "bg-white text-black font-semibold border-white"
+                                  : "bg-white/[0.05] text-white/65 border-white/10 hover:bg-white/10 hover:text-white font-medium"
+                              }`}
+                            >
+                              <Icon className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                              {label}
+                            </button>
+                          );
+                        })}
+                      </div>
                     </div>
+
+                    {selectedMovie.userAction === "Watched" && (
+                      <SentimentPicker
+                        movieId={selectedMovie.id}
+                        value={selectedMovie.sentiment ?? null}
+                        onChange={(next) => handleMovieSentimentChange(selectedMovie.id, next)}
+                      />
+                    )}
                   </div>
 
-                  {selectedMovie.userAction === "Watched" && (
-                    <SentimentPicker
-                      movieId={selectedMovie.id}
-                      value={selectedMovie.sentiment ?? null}
-                      onChange={(next) => handleMovieSentimentChange(selectedMovie.id, next)}
-                    />
-                  )}
-
-                  {/* Synopsis */}
-                  <div>
+                  {/* 3. Synopsis */}
+                  <div className="pt-4 border-t border-white/10">
                     <h3 className="text-[11px] font-medium uppercase tracking-widest text-white/40 mb-2">
                       Synopsis
                     </h3>
@@ -940,19 +1022,29 @@ export default function ChatView({
                     </p>
                   </div>
 
-                  {/* Cast */}
+                  {/* 4. Main Cast */}
                   {detailExtra.cast && detailExtra.cast.length > 0 && (
-                    <div>
-                      <h3 className="text-[11px] font-medium uppercase tracking-widest text-white/40 mb-1.5">
-                        Starring
+                    <div className="pt-4 border-t border-white/10 space-y-2.5">
+                      <h3 className="text-[11px] font-medium uppercase tracking-widest text-white/40">
+                        Main Cast
                       </h3>
-                      <p className="text-xs text-white/60 leading-relaxed">
-                        {detailExtra.cast.join(" · ")}
-                      </p>
+                      <div className="flex flex-wrap gap-1.5">
+                        {detailExtra.cast.map((actor, idx) => (
+                          <span
+                            key={idx}
+                            className="px-2.5 py-1 rounded-[8px] text-xs font-medium text-white/80 bg-white/[0.05] border border-white/[0.08]"
+                          >
+                            {actor}
+                          </span>
+                        ))}
+                      </div>
                     </div>
                   )}
 
-                  {/* Streaming Providers */}
+                  {/* 5. User Reviews */}
+                  <UserReviews movieId={selectedMovie.id} />
+
+                  {/* 6. Where to Watch */}
                   <WatchProviders movieId={selectedMovie.id} compact monochrome />
                 </div>
               </motion.div>
@@ -967,7 +1059,7 @@ export default function ChatView({
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
-              className="fixed inset-0 z-[130] flex items-center justify-center p-4 sm:p-6 bg-black/90 backdrop-blur-md"
+              className="fixed inset-0 z-[80] flex items-center justify-center p-4 sm:p-6 bg-black/90 backdrop-blur-md"
               onClick={() => {
                 trailerAbortRef.current?.abort();
                 setTrailerModal(null);

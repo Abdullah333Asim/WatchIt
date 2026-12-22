@@ -412,7 +412,7 @@ export async function fetchMovieCredits(
     }
     const data = await res.json();
     const cast = (data.credits?.cast || [])
-      .slice(0, 5)
+      .slice(0, 6)
       .map((c: any) => c.name)
       .filter(Boolean);
 

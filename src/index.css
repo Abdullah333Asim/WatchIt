@@ -18,12 +18,63 @@
 }
 
 html {
+  color-scheme: dark;
   scroll-padding-bottom: calc(6rem + env(safe-area-inset-bottom, 0px));
 }
 
 body {
-  @apply bg-[#141313] text-[#e5e2e1] antialiased;
+  @apply bg-[#0c0b0b] text-[#e5e2e1] antialiased;
   min-height: 100dvh;
+}
+
+/* Global WatchIt thin dark scrollbar (no native arrows) */
+html::-webkit-scrollbar,
+body::-webkit-scrollbar,
+*::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+html::-webkit-scrollbar-button,
+body::-webkit-scrollbar-button,
+*::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+html::-webkit-scrollbar-track,
+body::-webkit-scrollbar-track,
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+html::-webkit-scrollbar-corner,
+body::-webkit-scrollbar-corner,
+*::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+html::-webkit-scrollbar-thumb,
+body::-webkit-scrollbar-thumb,
+*::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.14);
+  border-radius: 9999px;
+}
+
+html::-webkit-scrollbar-thumb:hover,
+body::-webkit-scrollbar-thumb:hover,
+*::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.28);
+}
+
+@supports not selector(::-webkit-scrollbar) {
+  html,
+  body,
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: rgba(255, 255, 255, 0.18) transparent;
+  }
 }
 
 .markdown-body {
@@ -35,7 +86,7 @@ body {
 }
 
 .markdown-body h3 {
-  @apply text-base font-bold text-[#00dce5] mt-4 mb-2;
+  @apply text-base font-semibold text-white mt-4 mb-2;
 }
 
 .markdown-body ul {
@@ -50,22 +101,24 @@ body {
   @apply text-white font-semibold;
 }
 
-.dark-scrollbar {
-  scrollbar-color: #333 #141313;
-  scrollbar-width: thin;
-}
 .dark-scrollbar::-webkit-scrollbar {
-  width: 8px;
+  width: 6px;
+  height: 6px;
+}
+.dark-scrollbar::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
 }
 .dark-scrollbar::-webkit-scrollbar-track {
-  background: transparent; 
+  background: transparent;
 }
 .dark-scrollbar::-webkit-scrollbar-thumb {
-  background: #333; 
-  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.14);
+  border-radius: 9999px;
 }
 .dark-scrollbar::-webkit-scrollbar-thumb:hover {
-  background: #555; 
+  background: rgba(255, 255, 255, 0.28);
 }
 
 .custom-scrollbar::-webkit-scrollbar {
@@ -81,15 +134,16 @@ body {
   background: transparent;
 }
 .custom-scrollbar::-webkit-scrollbar-thumb {
-  background: #3f3f46;
+  background: rgba(255, 255, 255, 0.14);
   border-radius: 9999px;
 }
 .custom-scrollbar::-webkit-scrollbar-thumb:hover {
-  background: #52525b;
+  background: rgba(255, 255, 255, 0.28);
 }
 @supports not selector(::-webkit-scrollbar) {
+  .dark-scrollbar,
   .custom-scrollbar {
-    scrollbar-color: #3f3f46 transparent;
+    scrollbar-color: rgba(255, 255, 255, 0.18) transparent;
     scrollbar-width: thin;
   }
 }

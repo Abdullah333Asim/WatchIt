@@ -60,7 +60,7 @@ interface WatchProvidersProps {
   monochrome?: boolean;
 }
 
-export default function WatchProviders({ movieId, compact = false, monochrome = false }: WatchProvidersProps) {
+export default function WatchProviders({ movieId, compact = false, monochrome = true }: WatchProvidersProps) {
   const [selectedRegion, setSelectedRegion] = useState<RegionOption>(() => savedRegionPreference);
   const cacheKey = `${movieId}:${selectedRegion}`;
 
@@ -207,16 +207,14 @@ export default function WatchProviders({ movieId, compact = false, monochrome = 
               <div className="flex items-center gap-1.5">
                 {group.highlighted && (
                   <span
-                    className={`w-1.5 h-1.5 rounded-full ${monochrome ? "bg-white" : "bg-yellow-400"}`}
+                    className={`w-1.5 h-1.5 rounded-full ${monochrome ? "bg-white" : "bg-white/80"}`}
                     aria-hidden="true"
                   />
                 )}
                 <span
                   className={
                     group.highlighted
-                      ? monochrome
-                        ? "text-[11px] font-semibold text-white/90"
-                        : "text-[11px] font-semibold text-yellow-400"
+                      ? "text-[11px] font-semibold text-white/90"
                       : "text-[11px] font-medium text-white/50"
                   }
                 >
@@ -224,8 +222,12 @@ export default function WatchProviders({ movieId, compact = false, monochrome = 
                 </span>
               </div>
               <div className="flex flex-wrap gap-2">
-                {group.items.map((provider) => {
-                  const img = (
+                {group.items.map((provider) => (
+                  <div
+                    key={provider.provider_id}
+                    title={provider.provider_name}
+                    className="group inline-flex rounded-[8px]"
+                  >
                     <img
                       src={`https://image.tmdb.org/t/p/w92${provider.logo_path}`}
                       alt={provider.provider_name}
@@ -233,61 +235,18 @@ export default function WatchProviders({ movieId, compact = false, monochrome = 
                       decoding="async"
                       className={`w-9 h-9 rounded-[8px] border object-cover shadow-sm transition-transform duration-150 group-hover:-translate-y-0.5 group-hover:scale-105 ${
                         group.highlighted
-                          ? monochrome
-                            ? "border-white/25 group-hover:border-white/60"
-                            : "border-yellow-400/25 group-hover:border-yellow-400/60"
+                          ? "border-white/25 group-hover:border-white/60"
                           : "border-white/10 group-hover:border-white/35"
                       }`}
                     />
-                  );
-
-                  return data?.link ? (
-                    <a
-                      key={provider.provider_id}
-                      href={data.link}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      onClick={(e) => e.stopPropagation()}
-                      title={provider.provider_name}
-                      aria-label={`${group.label} on ${provider.provider_name}`}
-                      className="group inline-flex rounded-[8px] focus-visible:outline-2 focus-visible:outline-white/70 focus-visible:outline-offset-2"
-                    >
-                      {img}
-                    </a>
-                  ) : (
-                    <div
-                      key={provider.provider_id}
-                      title={provider.provider_name}
-                      className="group inline-flex rounded-[8px]"
-                    >
-                      {img}
-                    </div>
-                  );
-                })}
+                  </div>
+                ))}
               </div>
             </div>
           ))}
         </div>
       ) : (
         <p className="text-xs text-white/40 italic">Not currently available to stream in this region.</p>
-      )}
-
-      {/* JustWatch Attribution & External Link */}
-      {!loading && (hasAnyProviders || data?.link) && (
-        <div className="flex items-center justify-between gap-2 pt-0.5">
-          <span className="text-[10px] text-white/35">Data by JustWatch</span>
-          {data?.link && (
-            <a
-              href={data.link}
-              target="_blank"
-              rel="noopener noreferrer"
-              onClick={(e) => e.stopPropagation()}
-              className="text-[11px] text-white/55 hover:text-white transition-colors inline-flex items-center gap-1"
-            >
-              View all on JustWatch <span aria-hidden="true">↗</span>
-            </a>
-          )}
-        </div>
       )}
     </div>
   );

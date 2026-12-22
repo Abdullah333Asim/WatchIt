@@ -1,5 +1,5 @@
 import { motion, AnimatePresence, LayoutGroup, useReducedMotion } from "motion/react";
-import { MessageSquare, User, Search } from "lucide-react";
+import { MessageSquare, User, Search, Menu, Plus } from "lucide-react";
 import { useState, useEffect, ReactNode } from "react";
 import { auth } from "./lib/firebase.ts";
 import { onAuthStateChanged } from "firebase/auth";
@@ -128,49 +128,49 @@ export default function App() {
   const pageMeta = (() => {
     if (isAuthLoading) {
       return {
-        title: "WatchIt — AI Movie Recommendations & Smart Film Discovery",
-        description: "Discover your next favorite movie with WatchIt. AI-powered film recommendations, personalized swipe lists, and intelligent movie discovery."
+        title: "WatchIt",
+        description: "Discover your next favorite movie or TV show with WatchIt. Personalized swipe lists, watchlists, and AI-curated recommendations."
       };
     }
     if (!isAuthenticated) {
       return {
-        title: "Sign In · WatchIt",
-        description: "Sign in to WatchIt to swipe through movies, build your watchlist, and get personalized AI film recommendations."
+        title: "WatchIt | Sign In",
+        description: "Sign in to WatchIt to swipe through movies and TV shows, build your watchlist, and get personalized AI recommendations."
       };
     }
     switch (activeTab) {
       case "chat":
         return {
-          title: "AI Chat · WatchIt",
-          description: "Chat with WatchIt's AI movie concierge for personalized film recommendations tailored to your taste and mood."
+          title: "WatchIt | Chat",
+          description: "Chat with WatchIt's AI concierge for personalized movie and TV recommendations tailored to your taste and mood."
         };
       case "profile":
         return {
-          title: "Profile · WatchIt",
-          description: "Manage your WatchIt profile, personal watchlist, watched movie history, and taste preferences."
+          title: "WatchIt | Profile",
+          description: "Manage your WatchIt profile, personal watchlist, watched history, and taste preferences."
         };
       case "movies":
         if (movieListType === "Watchlist") {
           return {
-            title: "Watchlist · WatchIt",
-            description: "Browse, search, and filter movies saved to your WatchIt watchlist."
+            title: "WatchIt | Watchlist",
+            description: "Browse, search, and filter movies and TV shows saved to your WatchIt watchlist."
           };
         }
         if (movieListType === "Watched") {
           return {
-            title: "Watched · WatchIt",
-            description: "Explore and filter your watched movie history on WatchIt."
+            title: "WatchIt | Watched",
+            description: "Explore and filter your watched movies and TV shows on WatchIt."
           };
         }
         return {
-          title: "Not Watched · WatchIt",
-          description: "Review and filter movies marked as not watched on WatchIt."
+          title: "WatchIt | Not Watched",
+          description: "Review and filter titles marked as not watched on WatchIt."
         };
       case "swipe":
       default:
         return {
-          title: "Swipe · WatchIt",
-          description: "Swipe through curated movies and discover your next favorite film with smart recommendations on WatchIt."
+          title: "WatchIt | Swipe",
+          description: "Swipe through curated movies and TV shows to discover what to watch next on WatchIt."
         };
     }
   })();
@@ -205,7 +205,7 @@ export default function App() {
   };
 
   if (isAuthLoading) {
-    return <div className="min-h-screen bg-black" />;
+    return <div className="min-h-screen bg-[#0c0b0b]" />;
   }
 
   if (!isAuthenticated) {
@@ -216,35 +216,70 @@ export default function App() {
     <>
       {showSplash && <SplashAnimation onComplete={() => setShowSplash(false)} />}
       <div 
-        className="min-h-screen text-[#e5e2e1] font-sans selection:bg-white/10 overflow-x-hidden transition-colors duration-700 bg-black"
+        className="min-h-screen text-[#e5e2e1] font-sans selection:bg-white/10 overflow-x-hidden transition-colors duration-700 bg-[#0c0b0b]"
       >
-      {/* Ambient background glow that follows accent color */}
+      {/* Unified subtle top-center ambient depth across all views */}
       <div 
-        className="fixed inset-0 pointer-events-none transition-all duration-1000 z-0 opacity-50"
+        aria-hidden="true"
+        className="fixed inset-0 pointer-events-none z-0"
         style={{
-          background: activeTab === 'chat' 
-            ? 'transparent'
-            : activeTab === 'swipe'
-            ? `radial-gradient(ellipse at 50% -20%, ${accentColor}80 0%, transparent 80%)`
-            : `radial-gradient(circle at top center, ${accentColor}20 0%, transparent 70%)`,
+          background: 'radial-gradient(ellipse at 50% 0%, rgba(255,255,255,0.035), transparent 60%)',
         }}
       />
 
-      <header id="main-header" className={`${activeTab === 'profile' ? 'absolute' : 'fixed'} top-[env(safe-area-inset-top)] w-full bg-transparent flex justify-center items-center px-6 h-16 z-50 pointer-events-none transition-opacity duration-300 ${isChatSidebarOpen ? 'opacity-0' : 'opacity-100'}`}>
-        <LogoAnimation trigger={logoAnimTrigger} />
-        <button
-          type="button"
-          onClick={() => setIsQuickSearchOpen(true)}
-          aria-label="Quick search movies and TV shows"
-          aria-keyshortcuts="Control+K Meta+K"
-          title="Search movies & TV"
-          className={`absolute right-4 sm:right-6 top-1/2 -translate-y-1/2 ${
-            isChatSidebarOpen ? "pointer-events-none" : "pointer-events-auto"
-          } h-9 w-9 sm:w-auto sm:h-9 sm:px-3.5 rounded-full bg-white/[0.05] hover:bg-white/10 border border-white/10 backdrop-blur-md text-white/75 hover:text-white flex items-center justify-center sm:gap-2 transition-all cursor-pointer active:scale-95 focus-visible:outline-2 focus-visible:outline-white/70 focus-visible:outline-offset-2`}
-        >
-          <Search className="w-4 h-4 sm:w-3.5 sm:h-3.5 text-white/70 shrink-0" aria-hidden="true" />
-          <span className="hidden sm:inline text-xs font-medium text-white/70">Search</span>
-        </button>
+      {/* Balanced 3-Column Header: Left controls | Centered Wordmark | Right Search */}
+      <header
+        id="main-header"
+        className={`${activeTab === 'profile' ? 'absolute' : 'fixed'} top-[env(safe-area-inset-top)] w-full bg-transparent grid grid-cols-[1fr_auto_1fr] items-center px-4 sm:px-6 h-16 z-30 pointer-events-none transition-opacity duration-300 ${isChatSidebarOpen ? 'opacity-0' : 'opacity-100'}`}
+      >
+        <div className="flex items-center justify-start gap-2">
+          {activeTab === 'chat' && (
+            <>
+              <button
+                type="button"
+                onClick={() => window.dispatchEvent(new Event('watchit:chat-open-sidebar'))}
+                aria-label="Open chat history"
+                title="Chat history"
+                className={`${
+                  isChatSidebarOpen ? "pointer-events-none" : "pointer-events-auto"
+                } h-9 w-9 rounded-full bg-white/[0.05] hover:bg-white/10 border border-white/10 backdrop-blur-md text-white/75 hover:text-white flex items-center justify-center transition-all cursor-pointer active:scale-95 focus-visible:outline-2 focus-visible:outline-white/70 focus-visible:outline-offset-2`}
+              >
+                <Menu className="w-4 h-4 shrink-0" aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                onClick={() => window.dispatchEvent(new Event('watchit:chat-new'))}
+                aria-label="Start new chat"
+                title="New chat"
+                className={`${
+                  isChatSidebarOpen ? "pointer-events-none" : "pointer-events-auto"
+                } h-9 w-9 rounded-full bg-white/[0.05] hover:bg-white/10 border border-white/10 backdrop-blur-md text-white/75 hover:text-white flex items-center justify-center transition-all cursor-pointer active:scale-95 focus-visible:outline-2 focus-visible:outline-white/70 focus-visible:outline-offset-2`}
+              >
+                <Plus className="w-4 h-4 shrink-0" aria-hidden="true" />
+              </button>
+            </>
+          )}
+        </div>
+
+        <div className="flex items-center justify-center">
+          <LogoAnimation trigger={logoAnimTrigger} />
+        </div>
+
+        <div className="flex items-center justify-end">
+          <button
+            type="button"
+            onClick={() => setIsQuickSearchOpen(true)}
+            aria-label="Quick search movies and TV shows"
+            aria-keyshortcuts="Control+K Meta+K"
+            title="Search movies & TV"
+            className={`${
+              isChatSidebarOpen ? "pointer-events-none" : "pointer-events-auto"
+            } h-9 w-9 sm:w-auto sm:h-9 sm:px-3.5 rounded-full bg-white/[0.05] hover:bg-white/10 border border-white/10 backdrop-blur-md text-white/75 hover:text-white flex items-center justify-center sm:gap-2 transition-all cursor-pointer active:scale-95 focus-visible:outline-2 focus-visible:outline-white/70 focus-visible:outline-offset-2`}
+          >
+            <Search className="w-4 h-4 sm:w-3.5 sm:h-3.5 text-white/70 shrink-0" aria-hidden="true" />
+            <span className="hidden sm:inline text-xs font-medium text-white/70">Search</span>
+          </button>
+        </div>
       </header>
 
       <main className="pt-[calc(4rem+env(safe-area-inset-top))] pb-[calc(6rem+env(safe-area-inset-bottom))] md:pb-0 md:pt-16 min-h-[100dvh] relative">
@@ -262,8 +297,14 @@ export default function App() {
         </AnimatePresence>
       </main>
 
+      {/* Bottom Nav Gradient Scrim so scrolled content fades softly behind the floating nav island */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none fixed inset-x-0 bottom-0 h-24 bg-gradient-to-t from-[#0c0b0b] via-[#0c0b0b]/75 to-transparent z-20"
+      />
+
       {/* Floating Hovering Capsule Island Navigation (Both Mobile & Desktop) */}
-      <div className="fixed bottom-[calc(1rem+env(safe-area-inset-bottom))] md:bottom-6 left-1/2 -translate-x-1/2 z-50 w-[92vw] max-w-[390px] md:w-[440px] md:max-w-none">
+      <div className="fixed bottom-[calc(1rem+env(safe-area-inset-bottom))] md:bottom-6 left-1/2 -translate-x-1/2 z-30 w-[92vw] max-w-[390px] md:w-[440px] md:max-w-none">
         <LayoutGroup id="bottom-nav-group">
           <nav
             id="bottom-nav"

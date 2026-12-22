@@ -1,11 +1,11 @@
 import { useState, useEffect, useMemo, useRef } from "react";
 import { motion, AnimatePresence } from "motion/react";
-import { Filter, Star, ChevronDown, X, Search, RotateCcw, Play, Heart } from "lucide-react";
+import { Filter, Star, ChevronDown, X, Search, RotateCcw, Play, Heart, ExternalLink, Film, Loader2, Check, Bookmark, Trash2 } from "lucide-react";
 import { fetchWithUser } from "../lib/api";
 import { isTvMedia, getMediaType, getTmdbWebUrl, type MediaType, type MediaFilter } from "../lib/media";
-import StarRating from "./StarRating";
 import { usePageMetaOverride } from "../hooks/usePageMeta";
 import WatchProviders from "./WatchProviders";
+import UserReviews from "./UserReviews";
 import SentimentPicker, { SentimentCornerBadge, type MovieSentiment } from "./SentimentPicker";
 const isPassAction = (action: string | undefined | null) => action === 'Pass' || action === 'Not Watched';
 const matchesListType = (action: string | undefined | null, type: 'Watched' | 'Watchlist' | 'Pass') => {
@@ -71,7 +71,7 @@ export default function MovieListView({ listType, onBack }: { listType: 'Watched
 
   const [castMembers, setCastMembers] = useState<string[]>([]);
   const [isCastLoading, setIsCastLoading] = useState(false);
-  const [movieExtra, setMovieExtra] = useState<{ duration?: string; synopsis?: string }>({});
+  const [movieExtra, setMovieExtra] = useState<{ duration?: string; synopsis?: string; imdb_id?: string | null }>({});
 
   usePageMetaOverride(
     selectedMovie?.title ? `${selectedMovie.title} · WatchIt` : null,
@@ -99,11 +99,12 @@ export default function MovieListView({ listType, onBack }: { listType: 'Watched
           if (Array.isArray(data.cast) && data.cast.length > 0) {
             setCastMembers(data.cast);
           }
-          if (data.duration || data.synopsis) {
+          if (data.duration || data.synopsis || data.imdb_id) {
             setMovieExtra(prev => ({
               ...prev,
               duration: data.duration || prev.duration,
-              synopsis: (data.synopsis && data.synopsis !== 'No synopsis available.') ? data.synopsis : prev.synopsis
+              synopsis: (data.synopsis && data.synopsis !== 'No synopsis available.') ? data.synopsis : prev.synopsis,
+              imdb_id: data.imdb_id || prev.imdb_id
             }));
           }
         }
@@ -372,7 +373,7 @@ export default function MovieListView({ listType, onBack }: { listType: 'Watched
           {(yearFrom || yearTo) && (
             <button 
               onClick={() => { setYearFrom(''); setYearTo(''); }} 
-              className="text-[11px] text-[#00dce5] hover:underline"
+              className="text-[11px] text-white/60 hover:text-white transition-colors"
             >
               Reset
             </button>
@@ -386,7 +387,7 @@ export default function MovieListView({ listType, onBack }: { listType: 'Watched
               <select 
                 value={yearFrom}
                 onChange={(e) => setYearFrom(e.target.value)}
-                className="w-full bg-[#181818] border border-white/10 rounded-md px-2.5 py-1.5 text-xs text-white appearance-none outline-none focus:border-[#00dce5] transition-colors"
+                className="w-full bg-[#141313] border border-white/10 rounded-[8px] px-2.5 py-1.5 text-xs text-white appearance-none outline-none focus:border-white/35 transition-colors"
               >
                 <option value="">Any</option>
                 {availableYears.map(y => (
@@ -402,7 +403,7 @@ export default function MovieListView({ listType, onBack }: { listType: 'Watched
               <select 
                 value={yearTo}
                 onChange={(e) => setYearTo(e.target.value)}
-                className="w-full bg-[#181818] border border-white/10 rounded-md px-2.5 py-1.5 text-xs text-white appearance-none outline-none focus:border-[#00dce5] transition-colors"
+                className="w-full bg-[#141313] border border-white/10 rounded-[8px] px-2.5 py-1.5 text-xs text-white appearance-none outline-none focus:border-white/35 transition-colors"
               >
                 <option value="">Any</option>
                 {[...availableYears].reverse().map(y => (
@@ -429,10 +430,10 @@ export default function MovieListView({ listType, onBack }: { listType: 'Watched
                 key={d.label}
                 type="button"
                 onClick={() => setDecadeRange(d.from, d.to)}
-                className={`px-2 py-0.5 rounded text-[11px] font-medium transition-all ${
+                className={`px-2 py-0.5 rounded-full text-[11px] font-medium transition-all cursor-pointer ${
                   isActive
-                    ? 'bg-[#00dce5] text-black font-semibold'
-                    : 'bg-white/5 hover:bg-white/10 text-white/60 hover:text-white border border-white/5'
+                    ? 'bg-white text-black font-semibold'
+                    : 'bg-white/5 hover:bg-white/10 text-white/60 hover:text-white border border-white/10'
                 }`}
               >
                 {d.label}
@@ -448,7 +449,7 @@ export default function MovieListView({ listType, onBack }: { listType: 'Watched
           <div className="flex items-center gap-1.5">
             <label className="text-xs font-semibold uppercase tracking-wider text-white/70">Genres</label>
             {selectedGenres.length > 0 && (
-              <span className="text-[10px] bg-[#00dce5]/20 text-[#00dce5] px-1.5 py-0.2 rounded font-bold">
+              <span className="text-[10px] bg-white/15 text-white px-1.5 py-0.2 rounded-full font-semibold">
                 {selectedGenres.length}
               </span>
             )}
@@ -456,14 +457,14 @@ export default function MovieListView({ listType, onBack }: { listType: 'Watched
           {selectedGenres.length > 0 && (
             <button 
               onClick={() => setSelectedGenres([])} 
-              className="text-[11px] text-[#00dce5] hover:underline"
+              className="text-[11px] text-white/60 hover:text-white transition-colors"
             >
               Clear
             </button>
           )}
         </div>
 
-        <div className="flex flex-wrap gap-1.5 max-h-48 overflow-y-auto pr-1 custom-scrollbar [scrollbar-width:thin] [scrollbar-color:#3f3f46_transparent]">
+        <div className="flex flex-wrap gap-1.5 max-h-48 overflow-y-auto pr-1 custom-scrollbar">
           {uniqueGenres.map(genre => {
             const isSelected = selectedGenres.includes(genre);
             return (
@@ -471,10 +472,10 @@ export default function MovieListView({ listType, onBack }: { listType: 'Watched
                 key={genre}
                 type="button"
                 onClick={() => toggleGenre(genre)}
-                className={`px-2.5 py-1 rounded-md text-xs font-medium transition-all cursor-pointer ${
+                className={`px-2.5 py-1 rounded-full text-xs font-medium transition-all cursor-pointer ${
                   isSelected 
-                    ? 'bg-[#00dce5] text-black font-semibold shadow-sm shadow-[#00dce5]/20' 
-                    : 'bg-white/5 hover:bg-white/10 text-white/70 hover:text-white border border-white/10'
+                    ? 'bg-white text-black font-semibold' 
+                    : 'bg-white/5 hover:bg-white/10 text-white/65 hover:text-white border border-white/10'
                 }`}
               >
                 {genre}
@@ -491,32 +492,32 @@ export default function MovieListView({ listType, onBack }: { listType: 'Watched
           {(minRating > 0 || maxRating < 10) && (
             <button 
               onClick={() => { setMinRating(0); setMaxRating(10); }} 
-              className="text-[11px] text-yellow-400 hover:underline"
+              className="text-[11px] text-white/60 hover:text-white transition-colors"
             >
               Reset
             </button>
           )}
         </div>
 
-        <div className="flex items-center justify-between text-xs font-bold text-white px-0.5">
-          <span className="flex items-center gap-1 bg-yellow-500/10 border border-yellow-500/20 text-yellow-400 px-2 py-0.5 rounded-md">
-            <Star className="w-3 h-3 fill-current" /> {minRating.toFixed(1)}
+        <div className="flex items-center justify-between text-xs font-semibold text-white px-0.5">
+          <span className="flex items-center gap-1 bg-white/[0.04] border border-white/10 text-white/85 px-2 py-0.5 rounded-[8px]">
+            <Star className="w-3 h-3 text-[#F5C518] fill-[#F5C518]" /> {minRating.toFixed(1)}
           </span>
           <span className="text-white/30 text-[11px]">to</span>
-          <span className="flex items-center gap-1 bg-yellow-500/10 border border-yellow-500/20 text-yellow-400 px-2 py-0.5 rounded-md">
-            <Star className="w-3 h-3 fill-current" /> {maxRating.toFixed(1)}
+          <span className="flex items-center gap-1 bg-white/[0.04] border border-white/10 text-white/85 px-2 py-0.5 rounded-[8px]">
+            <Star className="w-3 h-3 text-[#F5C518] fill-[#F5C518]" /> {maxRating.toFixed(1)}
           </span>
         </div>
 
         {/* Dual Thumb Range Slider Track */}
         <div className="relative pt-2 pb-2">
-          <div className="relative h-2 w-full">
+          <div className="relative h-1.5 w-full">
             {/* Background track */}
             <div className="absolute inset-0 bg-white/10 rounded-full" />
             
             {/* Active highlighted range bar */}
             <div 
-              className="absolute top-0 bottom-0 bg-yellow-400 rounded-full"
+              className="absolute top-0 bottom-0 bg-white/75 rounded-full"
               style={{
                 left: `${(minRating / 10) * 100}%`,
                 right: `${100 - (maxRating / 10) * 100}%`
@@ -534,7 +535,7 @@ export default function MovieListView({ listType, onBack }: { listType: 'Watched
                 const val = parseFloat(e.target.value);
                 setMinRating(Math.min(val, maxRating - 0.2));
               }}
-              className="absolute inset-0 w-full appearance-none bg-transparent pointer-events-none z-10 [&::-webkit-slider-thumb]:pointer-events-auto [&::-webkit-slider-thumb]:w-4 [&::-webkit-slider-thumb]:h-4 [&::-webkit-slider-thumb]:rounded-full [&::-webkit-slider-thumb]:bg-white [&::-webkit-slider-thumb]:cursor-pointer [&::-webkit-slider-thumb]:shadow-lg [&::-moz-range-thumb]:pointer-events-auto [&::-moz-range-thumb]:w-4 [&::-moz-range-thumb]:h-4 [&::-moz-range-thumb]:rounded-full [&::-moz-range-thumb]:bg-white [&::-moz-range-thumb]:border-0"
+              className="absolute inset-0 w-full appearance-none bg-transparent pointer-events-none z-10 [&::-webkit-slider-thumb]:pointer-events-auto [&::-webkit-slider-thumb]:w-3.5 [&::-webkit-slider-thumb]:h-3.5 [&::-webkit-slider-thumb]:rounded-full [&::-webkit-slider-thumb]:bg-white [&::-webkit-slider-thumb]:cursor-pointer [&::-webkit-slider-thumb]:shadow-lg [&::-moz-range-thumb]:pointer-events-auto [&::-moz-range-thumb]:w-3.5 [&::-moz-range-thumb]:h-3.5 [&::-moz-range-thumb]:rounded-full [&::-moz-range-thumb]:bg-white [&::-moz-range-thumb]:border-0"
               aria-label="Minimum rating"
             />
 
@@ -549,7 +550,7 @@ export default function MovieListView({ listType, onBack }: { listType: 'Watched
                 const val = parseFloat(e.target.value);
                 setMaxRating(Math.max(val, minRating + 0.2));
               }}
-              className="absolute inset-0 w-full appearance-none bg-transparent pointer-events-none z-10 [&::-webkit-slider-thumb]:pointer-events-auto [&::-webkit-slider-thumb]:w-4 [&::-webkit-slider-thumb]:h-4 [&::-webkit-slider-thumb]:rounded-full [&::-webkit-slider-thumb]:bg-white [&::-webkit-slider-thumb]:cursor-pointer [&::-webkit-slider-thumb]:shadow-lg [&::-moz-range-thumb]:pointer-events-auto [&::-moz-range-thumb]:w-4 [&::-moz-range-thumb]:h-4 [&::-moz-range-thumb]:rounded-full [&::-moz-range-thumb]:bg-white [&::-moz-range-thumb]:border-0"
+              className="absolute inset-0 w-full appearance-none bg-transparent pointer-events-none z-10 [&::-webkit-slider-thumb]:pointer-events-auto [&::-webkit-slider-thumb]:w-3.5 [&::-webkit-slider-thumb]:h-3.5 [&::-webkit-slider-thumb]:rounded-full [&::-webkit-slider-thumb]:bg-white [&::-webkit-slider-thumb]:cursor-pointer [&::-webkit-slider-thumb]:shadow-lg [&::-moz-range-thumb]:pointer-events-auto [&::-moz-range-thumb]:w-3.5 [&::-moz-range-thumb]:h-3.5 [&::-moz-range-thumb]:rounded-full [&::-moz-range-thumb]:bg-white [&::-moz-range-thumb]:border-0"
               aria-label="Maximum rating"
             />
           </div>
@@ -569,10 +570,10 @@ export default function MovieListView({ listType, onBack }: { listType: 'Watched
                 key={p.label}
                 type="button"
                 onClick={() => { setMinRating(p.min); setMaxRating(p.max); }}
-                className={`flex-1 py-1 rounded text-[11px] font-medium transition-all text-center ${
+                className={`flex-1 py-1 rounded-full text-[11px] font-medium transition-all text-center cursor-pointer ${
                   isSelected 
-                    ? 'bg-yellow-400 text-black font-bold' 
-                    : 'bg-white/5 hover:bg-white/10 text-white/60 hover:text-white border border-white/5'
+                    ? 'bg-white text-black font-semibold' 
+                    : 'bg-white/5 hover:bg-white/10 text-white/60 hover:text-white border border-white/10'
                 }`}
               >
                 {p.label}
@@ -585,15 +586,15 @@ export default function MovieListView({ listType, onBack }: { listType: 'Watched
   );
 
   return (
-    <div className="w-full px-4 sm:px-6 lg:px-8 py-6 pb-20 md:pb-32 flex flex-col md:flex-row gap-6 lg:gap-8 relative">
+    <div className="w-full px-4 sm:px-6 lg:px-8 py-6 pb-32 flex flex-col md:flex-row gap-6 lg:gap-8 relative">
       {/* Desktop Filter Sidebar (Pins flush left on PC view) */}
       <aside className="hidden md:block w-64 lg:w-72 shrink-0 md:sticky md:top-20 self-start">
-        <div className="bg-[#121212] border border-white/10 rounded-md p-5 shadow-2xl space-y-6">
+        <div className="bg-[#141313] border border-white/10 rounded-[12px] p-5 shadow-2xl space-y-6">
           <div className="flex justify-between items-center pb-3 border-b border-white/10">
-            <h3 className="font-bold text-base text-white flex items-center gap-2">
-              <Filter className="w-4 h-4 text-yellow-400" /> Filters
+            <h3 className="font-semibold text-sm text-white flex items-center gap-2">
+              <Filter className="w-4 h-4 text-white/70" /> Filters
               {activeFiltersCount > 0 && (
-                <span className="text-[10px] bg-yellow-400/20 text-yellow-400 px-1.5 py-0.5 rounded-full font-bold">
+                <span className="text-[10px] bg-white text-black px-1.5 py-0.5 rounded-full font-semibold">
                   {activeFiltersCount}
                 </span>
               )}
@@ -601,7 +602,7 @@ export default function MovieListView({ listType, onBack }: { listType: 'Watched
             {activeFiltersCount > 0 && (
               <button 
                 onClick={clearFilters} 
-                className="text-xs text-white/50 hover:text-white transition-colors flex items-center gap-1"
+                className="text-xs text-white/50 hover:text-white transition-colors flex items-center gap-1 cursor-pointer"
               >
                 <RotateCcw className="w-3 h-3" /> Clear All
               </button>
@@ -619,7 +620,7 @@ export default function MovieListView({ listType, onBack }: { listType: 'Watched
           <div>
             <button 
               onClick={onBack} 
-              className="text-xs font-semibold text-yellow-400 hover:text-yellow-300 hover:underline mb-1.5 inline-flex items-center gap-1"
+              className="text-xs font-medium text-white/55 hover:text-white hover:underline mb-1.5 inline-flex items-center gap-1 cursor-pointer transition-colors"
             >
               &larr; Back to Profile
             </button>
@@ -634,12 +635,12 @@ export default function MovieListView({ listType, onBack }: { listType: 'Watched
           {/* Mobile Filter Toggle Button */}
           <button 
             onClick={() => setShowMobileFilters(!showMobileFilters)}
-            className="md:hidden bg-[#181818] border border-white/10 px-4 py-2 rounded-md text-sm font-medium flex items-center justify-between gap-2 text-white hover:bg-white/5 self-start"
+            className="md:hidden bg-[#141313] border border-white/10 px-4 py-2 rounded-full text-xs font-medium flex items-center justify-between gap-2 text-white hover:bg-white/5 self-start cursor-pointer"
           >
             <span className="flex items-center gap-2">
-              <Filter className="w-4 h-4 text-yellow-400" /> Filters
+              <Filter className="w-3.5 h-3.5 text-white/70" /> Filters
               {activeFiltersCount > 0 && (
-                <span className="text-[10px] bg-yellow-400 text-black px-1.5 py-0.5 rounded-full font-bold">
+                <span className="text-[10px] bg-white text-black px-1.5 py-0.5 rounded-full font-semibold">
                   {activeFiltersCount}
                 </span>
               )}
@@ -657,11 +658,11 @@ export default function MovieListView({ listType, onBack }: { listType: 'Watched
               exit={{ height: 0, opacity: 0 }}
               className="md:hidden overflow-hidden mb-6"
             >
-              <div className="bg-[#121212] border border-white/10 rounded-md p-5 shadow-2xl space-y-6">
+              <div className="bg-[#141313] border border-white/10 rounded-[12px] p-5 shadow-2xl space-y-6">
                 <div className="flex justify-between items-center pb-3 border-b border-white/10">
-                  <span className="text-xs font-bold text-white uppercase tracking-wider">Refine Results</span>
+                  <span className="text-xs font-semibold text-white uppercase tracking-wider">Refine Results</span>
                   {activeFiltersCount > 0 && (
-                    <button onClick={clearFilters} className="text-xs text-[#00dce5] hover:underline">Clear All</button>
+                    <button onClick={clearFilters} className="text-xs text-white/60 hover:text-white">Clear All</button>
                   )}
                 </div>
                 {filterSidebarContent}
@@ -751,12 +752,13 @@ export default function MovieListView({ listType, onBack }: { listType: 'Watched
             placeholder="Search by title..."
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            className="w-full bg-[#141414] border border-white/10 rounded-md pl-10 pr-10 py-2.5 text-sm text-white placeholder:text-white/40 outline-none focus:border-[#00dce5] transition-colors"
+            className="w-full bg-[#141313] border border-white/10 rounded-[12px] pl-10 pr-10 py-2.5 text-sm text-white placeholder:text-white/40 outline-none focus:border-white/35 transition-colors"
           />
           {searchQuery && (
             <button 
               onClick={() => setSearchQuery('')}
-              className="absolute right-3.5 top-1/2 -translate-y-1/2 text-white/40 hover:text-white"
+              aria-label="Clear search"
+              className="absolute right-3.5 top-1/2 -translate-y-1/2 text-white/40 hover:text-white cursor-pointer"
             >
               <X className="w-4 h-4" />
             </button>
@@ -766,63 +768,69 @@ export default function MovieListView({ listType, onBack }: { listType: 'Watched
         {/* Movies Grid */}
         {loading ? (
           <div className="flex flex-col items-center justify-center py-24">
-            <div className="w-8 h-8 rounded-full border-2 border-t-[#00dce5] border-white/10 animate-spin mb-3" />
+            <div className="w-8 h-8 rounded-full border-2 border-t-white border-white/10 animate-spin mb-3" />
             <p className="text-xs text-white/40 font-medium">Loading collection...</p>
           </div>
         ) : filteredMovies.length === 0 ? (
-          <div className="text-center py-20 bg-[#121212] border border-dashed border-white/10 rounded-lg p-8">
-            <p className="text-white/60 text-base font-medium mb-1">No movies match your filters</p>
+          <div className="text-center py-20 bg-[#141313] border border-dashed border-white/10 rounded-[12px] p-8">
+            <p className="text-white/60 text-base font-medium mb-1">No titles match your filters</p>
             <p className="text-white/40 text-xs mb-4">Try adjusting your year, genre, or rating criteria.</p>
             {activeFiltersCount > 0 && (
               <button 
                 onClick={clearFilters} 
-                className="px-4 py-2 bg-[#00dce5] text-black text-xs font-bold rounded-md hover:bg-[#00c5cd] transition-colors cursor-pointer"
+                className="px-4 py-2 bg-white text-black text-xs font-semibold rounded-full hover:bg-white/90 transition-colors cursor-pointer"
               >
                 Clear all filters
               </button>
             )}
           </div>
         ) : (
-          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6 gap-3 sm:gap-4">
+          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6 gap-x-3.5 gap-y-6 sm:gap-x-4">
             <AnimatePresence>
               {visibleMovies.map((movie) => (
-                <motion.div 
+                <motion.button 
                   key={movie.id}
+                  type="button"
                   layout
-                  initial={{ opacity: 0, scale: 0.95 }}
+                  initial={{ opacity: 0, scale: 0.96 }}
                   animate={{ opacity: 1, scale: 1 }}
-                  exit={{ opacity: 0, scale: 0.95 }}
-                  transition={{ duration: 0.2 }}
-                  className="group relative aspect-[2/3] rounded-md overflow-hidden shadow-lg border border-white/5 bg-[#141414] cursor-pointer"
+                  exit={{ opacity: 0, scale: 0.96 }}
+                  transition={{ duration: 0.18 }}
+                  className="group flex flex-col text-left cursor-pointer focus-visible:outline-2 focus-visible:outline-white/70 focus-visible:outline-offset-2 rounded-[12px]"
                   onClick={() => handleSelectMovie(movie)}
                 >
-                  <img 
-                    src={movie.poster_url} 
-                    loading="lazy"
-                    decoding="async"
-                    className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300" 
-                    alt={movie.title ? `Poster for ${movie.title}` : "Movie poster"} 
-                  />
-                  <div className="absolute inset-0 bg-gradient-to-t from-black via-black/30 to-transparent opacity-90 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity" />
-                  {isTvMedia(movie) && (
-                    <span className="absolute top-1.5 left-1.5 z-10 pointer-events-none px-1.5 py-0.5 rounded bg-black/70 backdrop-blur-sm border border-white/15 text-[9px] font-semibold uppercase tracking-wider text-white/85 leading-none shadow-md">
-                      TV
-                    </span>
-                  )}
-                  {listType === 'Watched' && <SentimentCornerBadge sentiment={movie.sentiment} />}
-                  
-                  <div className="absolute bottom-0 left-0 w-full p-3 translate-y-0 sm:translate-y-3 sm:group-hover:translate-y-0 transition-transform">
-                    <h2 className="text-xs sm:text-sm font-bold text-white mb-1 leading-tight truncate">{movie.title}</h2>
-                    <div className="flex items-center gap-2 text-[11px] font-medium">
-                      <span className="text-white/60">{movie.year}</span>
-                      {movie.rating != null && (
-                        <span className="flex items-center gap-0.5 text-yellow-400 font-semibold">
-                          <Star className="w-3 h-3 fill-current" /> {Number(movie.rating).toFixed(1)}
-                        </span>
-                      )}
-                    </div>
+                  <div className="relative aspect-[2/3] w-full rounded-[12px] overflow-hidden bg-[#141313] ring-1 ring-white/10 group-hover:ring-white/25 group-hover:-translate-y-0.5 transition-all duration-200 shadow-lg">
+                    <img 
+                      src={movie.poster_url} 
+                      loading="lazy"
+                      decoding="async"
+                      className="w-full h-full object-cover" 
+                      alt={movie.title ? `Poster for ${movie.title}` : "Poster"} 
+                    />
+                    {isTvMedia(movie) && (
+                      <span className="absolute top-1.5 left-1.5 z-10 pointer-events-none px-1.5 py-0.5 rounded bg-black/75 backdrop-blur-sm border border-white/10 text-[9px] font-semibold uppercase tracking-wider text-white/85 leading-none shadow-md">
+                        TV
+                      </span>
+                    )}
+                    {listType === 'Watched' && <SentimentCornerBadge sentiment={movie.sentiment} />}
                   </div>
-                </motion.div>
+
+                  <h2 className="mt-2 text-xs font-medium text-white/85 group-hover:text-white truncate transition-colors w-full">
+                    {movie.title}
+                  </h2>
+                  <div className="mt-0.5 flex items-center gap-1.5 text-[11px] font-medium text-white/45">
+                    {movie.year > 0 && <span>{movie.year}</span>}
+                    {movie.year > 0 && movie.rating != null && Number(movie.rating) > 0 && (
+                      <span className="text-white/25" aria-hidden="true">·</span>
+                    )}
+                    {movie.rating != null && Number(movie.rating) > 0 && (
+                      <span className="inline-flex items-center gap-0.5 text-white/70">
+                        <Star className="w-2.5 h-2.5 text-[#F5C518] fill-[#F5C518]" aria-hidden="true" />
+                        {Number(movie.rating).toFixed(1)}
+                      </span>
+                    )}
+                  </div>
+                </motion.button>
               ))}
             </AnimatePresence>
           </div>
@@ -831,7 +839,7 @@ export default function MovieListView({ listType, onBack }: { listType: 'Watched
         {/* Incremental loading sentinel */}
         {displayLimit < filteredMovies.length && (
           <div ref={loadMoreRef} className="py-8 flex justify-center items-center">
-            <div className="w-6 h-6 rounded-full border-2 border-t-yellow-400 border-white/10 animate-spin" />
+            <div className="w-6 h-6 rounded-full border-2 border-t-white border-white/10 animate-spin" />
           </div>
         )}
       </main>
@@ -840,140 +848,197 @@ export default function MovieListView({ listType, onBack }: { listType: 'Watched
       <AnimatePresence>
         {selectedMovie && (() => {
           const isTv = isTvMedia(selectedMovie);
-          const imdbId = selectedMovie.imdb_id || (selectedMovie as any).imdbId;
+          const imdbId = movieExtra.imdb_id || selectedMovie.imdb_id || (selectedMovie as any).imdbId || null;
           const imdbUrl = imdbId ? `https://www.imdb.com/title/${imdbId}/` : null;
           const duration = movieExtra.duration || selectedMovie.duration || (isTv ? "" : "120m");
           const rawSynopsis = (selectedMovie.synopsis && selectedMovie.synopsis !== 'No synopsis available.') 
             ? selectedMovie.synopsis 
             : movieExtra.synopsis;
           const synopsis = rawSynopsis || (isCastLoading ? "" : "No synopsis available.");
-          const genre = selectedMovie.genre || "";
-          const rating = selectedMovie.rating != null ? selectedMovie.rating : 0;
+          const genresList = selectedMovie.genre && selectedMovie.genre !== "Unknown"
+            ? String(selectedMovie.genre).split(',').map((g: string) => g.trim()).filter(Boolean)
+            : [];
+          const rating = Number(selectedMovie.rating) || 0;
 
           return (
-            <motion.div 
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              exit={{ opacity: 0 }}
-              className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm" 
-              onClick={handleCloseMovie}
+            <div
+              className="fixed inset-0 z-[60] flex items-center justify-center p-4"
+              role="dialog"
+              aria-modal="true"
+              aria-label={selectedMovie.title}
             >
-              <motion.div 
-                initial={{ scale: 0.95, opacity: 0, y: 10 }}
+              <motion.div
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                exit={{ opacity: 0 }}
+                transition={{ duration: 0.16 }}
+                className="absolute inset-0 bg-black/80 backdrop-blur-sm"
+                onClick={handleCloseMovie}
+              />
+              <motion.div
+                initial={{ scale: 0.96, opacity: 0, y: 12 }}
                 animate={{ scale: 1, opacity: 1, y: 0 }}
-                exit={{ scale: 0.95, opacity: 0, y: 10 }}
-                className="relative bg-[#1c1b1b] border border-white/10 p-5 sm:p-6 rounded-2xl max-w-xl md:max-w-2xl w-full shadow-2xl max-h-[90dvh] overflow-y-auto overscroll-contain" 
+                exit={{ scale: 0.96, opacity: 0, y: 12 }}
+                transition={{ type: "spring", stiffness: 420, damping: 34 }}
+                className="relative z-10 max-w-xl w-full bg-[#141313] border border-white/10 rounded-[16px] shadow-2xl overflow-hidden flex flex-col max-h-[85dvh] overscroll-contain"
                 onClick={e => e.stopPropagation()}
               >
                 <button
                   type="button"
                   onClick={handleCloseMovie}
-                  className="absolute top-4 right-4 z-20 p-1.5 rounded-lg text-white/50 hover:text-white hover:bg-white/10 focus-visible:outline-2 focus-visible:outline-white/70 transition-colors cursor-pointer"
+                  className="absolute top-3.5 right-3.5 z-20 p-1.5 rounded-full text-white/45 hover:text-white hover:bg-white/[0.08] focus-visible:outline-2 focus-visible:outline-white/70 transition-colors cursor-pointer"
                   aria-label="Close modal"
                   title="Close"
                 >
-                  <X className="w-5 h-5" aria-hidden="true" />
+                  <X className="w-4 h-4" aria-hidden="true" />
                 </button>
 
-                <div className="flex flex-col md:flex-row gap-5 md:gap-6">
-                  {/* LEFT SIDE: Poster, Title, Meta, Stars, Synopsis, Cast */}
-                  <div className="flex-1 min-w-0 flex flex-col justify-between space-y-4">
-                    {/* Top Row: Poster + Title + Meta + Star Rating */}
-                    <div className="flex gap-4 items-start">
-                      {imdbUrl ? (
-                        <a
-                          href={imdbUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="shrink-0 transition-transform hover:scale-105"
-                          title="Open in IMDb"
-                        >
-                          <img 
-                            src={selectedMovie.poster_url} 
-                            loading="lazy"
-                            decoding="async"
-                            className="w-20 h-28 sm:w-24 sm:h-36 object-cover rounded-lg shadow-md border border-white/10 shrink-0" 
-                            alt={selectedMovie.title ? `Poster for ${selectedMovie.title}` : "Movie poster"} 
-                          />
-                        </a>
+                <div className="p-5 sm:p-6 pb-8 overflow-y-auto flex-1 custom-scrollbar space-y-5">
+                  {/* 1. Header: Crisp Rectangular Poster, Title (no-underline), Metadata, /10 Rating, Left-Aligned CTAs */}
+                  <div className="flex flex-col sm:flex-row gap-4 sm:gap-5 pr-6">
+                    <div className="w-24 sm:w-28 aspect-[2/3] rounded-[12px] overflow-hidden bg-white/[0.04] ring-1 ring-white/10 shrink-0 flex items-center justify-center shadow-lg">
+                      {selectedMovie.poster_url ? (
+                        <img
+                          src={selectedMovie.poster_url}
+                          loading="lazy"
+                          decoding="async"
+                          className="w-full h-full object-cover"
+                          alt={selectedMovie.title ? `Poster for ${selectedMovie.title}` : "Poster"}
+                        />
                       ) : (
-                        <div className="shrink-0">
-                          <img 
-                            src={selectedMovie.poster_url} 
-                            loading="lazy"
-                            decoding="async"
-                            className="w-20 h-28 sm:w-24 sm:h-36 object-cover rounded-lg shadow-md border border-white/10 shrink-0" 
-                            alt={selectedMovie.title ? `Poster for ${selectedMovie.title}` : "Movie poster"} 
-                          />
+                        <Film className="w-6 h-6 text-white/25" aria-hidden="true" />
+                      )}
+                    </div>
+
+                    <div className="flex-1 min-w-0 flex flex-col">
+                      <h3 className="text-xl sm:text-2xl font-display font-semibold text-white leading-snug no-underline">
+                        {selectedMovie.title}
+                      </h3>
+
+                      <div className="flex flex-wrap items-center gap-2 mt-2 text-xs text-white/60">
+                        {isTv && (
+                          <span className="text-[10px] font-medium uppercase tracking-wider px-1.5 py-0.5 rounded bg-white/10 text-white/75">
+                            TV
+                          </span>
+                        )}
+                        {selectedMovie.year > 0 && <span>{selectedMovie.year}</span>}
+                        {duration && (
+                          <>
+                            {selectedMovie.year > 0 && <span className="text-white/25" aria-hidden="true">·</span>}
+                            <span>{duration}</span>
+                          </>
+                        )}
+                        {rating > 0 && (
+                          <span className="bg-white/[0.08] border border-white/10 rounded-[8px] px-2.5 py-1 text-sm font-semibold text-white inline-flex items-center gap-1.5 tabular-nums ml-0.5">
+                            <Star className="w-3.5 h-3.5 text-[#F5C518] fill-[#F5C518]" aria-hidden="true" />
+                            <span>{rating.toFixed(1)}</span>
+                            <span className="text-white/45 font-normal text-xs">/ 10</span>
+                          </span>
+                        )}
+                      </div>
+
+                      {genresList.length > 0 && (
+                        <div className="flex flex-wrap gap-1.5 mt-2.5">
+                          {genresList.slice(0, 4).map((g: string) => (
+                            <span
+                              key={g}
+                              className="px-2.5 py-0.5 rounded-full bg-white/[0.05] border border-white/10 text-[11px] font-medium text-white/70"
+                            >
+                              {g}
+                            </span>
+                          ))}
                         </div>
                       )}
 
-                      <div className="flex-1 min-w-0 pr-9 md:pr-0">
+                      {/* Left-Aligned Trailer + IMDb CTAs */}
+                      <div className="flex flex-wrap items-center justify-start gap-2.5 mt-4">
+                        {isTrailerLoading ? (
+                          <span className="bg-white/[0.05] border border-white/10 text-white/45 font-medium rounded-[8px] px-4 py-2 text-sm inline-flex items-center gap-2">
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                            Trailer
+                          </span>
+                        ) : currentTrailerKey ? (
+                          <button
+                            type="button"
+                            onClick={() => setActiveTrailerKey(currentTrailerKey)}
+                            className="bg-[#E50914] hover:bg-[#f6121d] text-white font-semibold rounded-[8px] px-4 py-2 text-sm inline-flex items-center gap-2 transition-colors cursor-pointer active:scale-[0.98] focus-visible:outline-2 focus-visible:outline-white/70 focus-visible:outline-offset-2"
+                          >
+                            <Play className="w-3.5 h-3.5 fill-current" aria-hidden="true" />
+                            Watch Trailer
+                          </button>
+                        ) : null}
+
                         {imdbUrl ? (
                           <a
                             href={imdbUrl}
                             target="_blank"
                             rel="noopener noreferrer"
-                            className="hover:underline hover:text-[#F5C518] transition-colors"
-                            title="Open in IMDb"
+                            className="bg-[#F5C518] hover:bg-[#e5b614] text-black font-bold rounded-[8px] px-4 py-2 text-sm inline-flex items-center gap-1.5 transition-colors no-underline focus-visible:outline-2 focus-visible:outline-white/70 focus-visible:outline-offset-2"
                           >
-                            <h3 className="text-lg sm:text-xl font-bold text-white leading-tight mb-1">
-                              {selectedMovie.title}
-                            </h3>
+                            IMDb
+                            <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
                           </a>
                         ) : (
-                          <h3 className="text-lg sm:text-xl font-bold text-white leading-tight mb-1">
-                            {selectedMovie.title}
-                          </h3>
+                          <a
+                            href={getTmdbWebUrl(selectedMovie)}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="bg-white/[0.08] hover:bg-white/[0.14] border border-white/10 text-white font-semibold rounded-[8px] px-4 py-2 text-sm inline-flex items-center gap-1.5 transition-colors no-underline focus-visible:outline-2 focus-visible:outline-white/70 focus-visible:outline-offset-2"
+                          >
+                            TMDb
+                            <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
+                          </a>
                         )}
-
-                        <div className="flex flex-wrap items-center gap-2 text-xs text-white/60 mb-2">
-                          {isTv && (
-                            <span className="text-[10px] font-medium uppercase tracking-wider px-1.5 py-0.5 rounded bg-white/10 text-white/70">
-                              TV
-                            </span>
-                          )}
-                          {selectedMovie.year > 0 && <span>{selectedMovie.year}</span>}
-                          {duration && (
-                            <>
-                              {selectedMovie.year > 0 && <span>•</span>}
-                              <span>{duration}</span>
-                            </>
-                          )}
-                        </div>
-
-                        {/* Genre Badges */}
-                        {genre && (
-                          <div className="flex flex-wrap gap-1.5 mb-2.5">
-                            {genre.split(',').map((g: string) => g.trim()).filter(Boolean).slice(0, 3).map((g: string) => (
-                              <span key={g} className="px-2 py-0.5 rounded-md bg-white/10 text-white/80 text-[11px] font-medium border border-white/5">
-                                {g}
-                              </span>
-                            ))}
-                          </div>
-                        )}
-
-                        {/* Reviews out of 5 Yellow Stars */}
-                        <div className="pt-0.5">
-                          <StarRating rating={rating} />
-                        </div>
                       </div>
                     </div>
+                  </div>
 
-                    {/* Synopsis Section */}
-                    <div className="space-y-1">
-                      <h4 className="text-[11px] font-semibold uppercase tracking-wider text-white/40">Synopsis</h4>
-                      {isCastLoading && !rawSynopsis ? (
-                        <div className="text-xs text-white/30 animate-pulse">Loading synopsis...</div>
-                      ) : (
-                        <p className="text-xs sm:text-sm text-white/70 leading-relaxed line-clamp-3 sm:line-clamp-4">
-                          {synopsis}
-                        </p>
+                  {/* 2. List Actions + Sentiment */}
+                  <div className="pt-4 border-t border-white/10 space-y-4">
+                    <div className="flex flex-wrap items-center gap-2">
+                      {listType === 'Watchlist' && (
+                        <button
+                          type="button"
+                          onClick={() => handleMoveToWatched(selectedMovie.id)}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full bg-white text-black text-xs font-semibold hover:bg-white/90 transition-colors cursor-pointer active:scale-95"
+                        >
+                          <Check className="w-3.5 h-3.5" aria-hidden="true" />
+                          Mark as Watched
+                        </button>
                       )}
+
+                      {(listType === 'Pass' || isPassAction(selectedMovie.action)) && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => handleMoveToWatchlist(selectedMovie.id)}
+                            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full bg-white text-black text-xs font-semibold hover:bg-white/90 transition-colors cursor-pointer active:scale-95"
+                          >
+                            <Bookmark className="w-3.5 h-3.5" aria-hidden="true" />
+                            Add to Watchlist
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleMoveToWatched(selectedMovie.id)}
+                            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full bg-white/[0.06] hover:bg-white/12 border border-white/10 text-white text-xs font-medium transition-colors cursor-pointer active:scale-95"
+                          >
+                            <Check className="w-3.5 h-3.5" aria-hidden="true" />
+                            Mark as Watched
+                          </button>
+                        </>
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={() => handleRemove(selectedMovie.id)}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full bg-white/[0.04] hover:bg-red-500/15 border border-white/10 hover:border-red-500/25 text-white/60 hover:text-red-400 text-xs font-medium transition-colors cursor-pointer active:scale-95"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                        {(listType === 'Pass' || isPassAction(selectedMovie.action)) ? 'Reset to Swipe Queue' : `Remove from ${listType}`}
+                      </button>
                     </div>
 
-                    {/* Where to Watch Section */}
-                                        {(listType === 'Watched' || selectedMovie.action === 'Watched') && (
+                    {(listType === 'Watched' || selectedMovie.action === 'Watched') && (
                       <SentimentPicker
                         movieId={selectedMovie.id}
                         value={selectedMovie.sentiment ?? null}
@@ -981,121 +1046,53 @@ export default function MovieListView({ listType, onBack }: { listType: 'Watched
                         compact
                       />
                     )}
-
-                    <WatchProviders movieId={selectedMovie.id} compact />
-
-                    {/* Main Cast Section */}
-                    <div className="space-y-1.5">
-                      <h4 className="text-[11px] font-semibold uppercase tracking-wider text-white/40">Main Cast</h4>
-                      {isCastLoading ? (
-                        <div className="text-xs text-white/30 animate-pulse">Loading cast members...</div>
-                      ) : castMembers.length > 0 ? (
-                        <div className="flex flex-wrap gap-1.5">
-                          {castMembers.map((actor, idx) => (
-                            <span key={idx} className="text-xs text-white/80 bg-white/5 px-2 py-0.5 rounded-md border border-white/5">
-                              {actor}
-                            </span>
-                          ))}
-                        </div>
-                      ) : (
-                        <div className="text-xs text-white/40 italic">Cast information unavailable</div>
-                      )}
-                    </div>
                   </div>
 
-                  {/* RIGHT SIDE: Action Buttons */}
-                  <div className="w-full md:w-56 shrink-0 flex flex-col justify-center space-y-2.5 md:border-l md:border-white/10 md:pl-6 md:pt-9 pt-3 border-t md:border-t-0 border-white/10">
-                    {listType === 'Watchlist' && (
-                      <button 
-                        onClick={() => handleMoveToWatched(selectedMovie.id)}
-                        className="w-full py-2.5 bg-white text-black text-xs sm:text-sm font-bold rounded-xl hover:bg-gray-200 transition-colors shadow-lg cursor-pointer"
-                      >
-                        Mark as Watched
-                      </button>
-                    )}
-
-                    {(listType === 'Pass' || isPassAction(selectedMovie.action)) && (
-                      <>
-                        <button 
-                          onClick={() => handleMoveToWatchlist(selectedMovie.id)}
-                          className="w-full py-2.5 bg-[#f59e0b] hover:bg-[#d97706] text-black text-xs sm:text-sm font-bold rounded-xl transition-colors shadow-lg cursor-pointer"
-                        >
-                          Add to Watchlist
-                        </button>
-                        <button 
-                          onClick={() => handleMoveToWatched(selectedMovie.id)}
-                          className="w-full py-2.5 bg-white text-black text-xs sm:text-sm font-bold rounded-xl hover:bg-gray-200 transition-colors shadow-lg cursor-pointer"
-                        >
-                          Mark as Watched
-                        </button>
-                      </>
-                    )}
-
-                    {isTrailerLoading ? (
-                      <button 
-                        disabled
-                        className="w-full py-2.5 bg-red-600/70 text-white/90 text-xs sm:text-sm font-bold rounded-xl shadow-lg flex items-center justify-center gap-2 cursor-wait"
-                      >
-                        <div className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />
-                        <span>Loading Trailer...</span>
-                      </button>
-                    ) : currentTrailerKey ? (
-                      <button 
-                        onClick={() => setActiveTrailerKey(currentTrailerKey)}
-                        className="w-full py-2.5 bg-red-600 hover:bg-red-700 text-white text-xs sm:text-sm font-bold rounded-xl transition-colors shadow-lg flex items-center justify-center gap-2 cursor-pointer active:scale-[0.98]"
-                      >
-                        <Play className="w-4 h-4 fill-current" />
-                        <span>Watch Trailer</span>
-                      </button>
+                  {/* 3. Synopsis */}
+                  <div className="pt-4 border-t border-white/10 space-y-2">
+                    <h4 className="text-[11px] font-medium uppercase tracking-widest text-white/40">Synopsis</h4>
+                    {isCastLoading && !rawSynopsis ? (
+                      <div className="text-xs text-white/30 animate-pulse">Loading synopsis...</div>
                     ) : (
-                      <button 
-                        disabled
-                        className="w-full py-2.5 bg-white/5 border border-white/10 text-white/40 text-xs sm:text-sm font-semibold rounded-xl flex items-center justify-center gap-2 cursor-not-allowed"
-                        title="Trailer not available for this movie"
-                      >
-                        <Play className="w-4 h-4 opacity-40" />
-                        <span>Trailer Unavailable</span>
-                      </button>
+                      <p className="text-sm text-white/75 leading-relaxed">
+                        {synopsis}
+                      </p>
                     )}
-
-                    {imdbUrl ? (
-                      <a
-                        href={imdbUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="w-full py-2.5 bg-[#F5C518] hover:bg-[#e2b616] text-black text-xs sm:text-sm font-bold rounded-xl transition-colors shadow-lg flex items-center justify-center gap-2 text-center cursor-pointer"
-                      >
-                        Open in IMDb
-                      </a>
-                    ) : (
-                      <a
-                        href={getTmdbWebUrl(selectedMovie)}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        style={{ backgroundColor: 'rgb(3, 37, 65)' }}
-                        className="w-full py-2.5 hover:opacity-90 text-white text-xs sm:text-sm font-bold rounded-xl transition-colors shadow-lg flex items-center justify-center gap-2 text-center cursor-pointer"
-                      >
-                        Open in TMDb
-                      </a>
-                    )}
-
-                    <button 
-                      onClick={() => handleRemove(selectedMovie.id)}
-                      className="w-full py-2.5 bg-red-500/10 text-red-500 text-xs sm:text-sm font-bold rounded-xl hover:bg-red-500/20 transition-colors cursor-pointer"
-                    >
-                      {(listType === 'Pass' || isPassAction(selectedMovie.action)) ? 'Reset to Swipe Queue' : `Remove from ${listType}`}
-                    </button>
-
-                    <button 
-                      onClick={handleCloseMovie}
-                      className="w-full py-2 bg-transparent text-white/60 text-xs sm:text-sm font-bold rounded-xl hover:text-white transition-colors cursor-pointer"
-                    >
-                      Cancel
-                    </button>
                   </div>
+
+                  {/* 4. Main Cast */}
+                  <div className="pt-4 border-t border-white/10 space-y-2.5">
+                    <h4 className="text-[11px] font-medium uppercase tracking-widest text-white/40">Main Cast</h4>
+                    {isCastLoading ? (
+                      <div className="flex flex-wrap gap-1.5 animate-pulse">
+                        {[0, 1, 2, 3].map((i) => (
+                          <div key={i} className="h-6 w-24 rounded-[8px] bg-white/[0.06]" />
+                        ))}
+                      </div>
+                    ) : castMembers.length > 0 ? (
+                      <div className="flex flex-wrap gap-1.5">
+                        {castMembers.map((actor, idx) => (
+                          <span
+                            key={idx}
+                            className="px-2.5 py-1 rounded-[8px] text-xs font-medium text-white/80 bg-white/[0.05] border border-white/[0.08]"
+                          >
+                            {actor}
+                          </span>
+                        ))}
+                      </div>
+                    ) : (
+                      <div className="text-xs text-white/40">Cast information unavailable.</div>
+                    )}
+                  </div>
+
+                  {/* 5. User Reviews */}
+                  <UserReviews movieId={selectedMovie.id} />
+
+                  {/* 6. Where to Watch */}
+                  <WatchProviders movieId={selectedMovie.id} compact monochrome />
                 </div>
               </motion.div>
-            </motion.div>
+            </div>
           );
         })()}
       </AnimatePresence>
@@ -1107,7 +1104,7 @@ export default function MovieListView({ listType, onBack }: { listType: 'Watched
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
-            className="fixed inset-0 z-[120] flex items-center justify-center p-4 sm:p-6 bg-black/90 backdrop-blur-md"
+            className="fixed inset-0 z-[80] flex items-center justify-center p-4 sm:p-6 bg-black/90 backdrop-blur-md"
             onClick={() => setActiveTrailerKey(null)}
           >
             <motion.div
