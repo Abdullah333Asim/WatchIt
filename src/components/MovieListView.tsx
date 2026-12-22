@@ -1,7 +1,8 @@
 import { useState, useEffect, useMemo, useRef } from "react";
 import { motion, AnimatePresence } from "motion/react";
-import { Filter, Star, ChevronDown, X, Search, RotateCcw, Play } from "lucide-react";
+import { Filter, Star, ChevronDown, X, Search, RotateCcw, Play, Heart } from "lucide-react";
 import { fetchWithUser } from "../lib/api";
+import { isTvMedia, getMediaType, getTmdbWebUrl, type MediaType, type MediaFilter } from "../lib/media";
 import StarRating from "./StarRating";
 import { usePageMetaOverride } from "../hooks/usePageMeta";
 import WatchProviders from "./WatchProviders";
@@ -25,6 +26,7 @@ interface Movie {
   sentiment?: MovieSentiment | null;
   imdb_id?: string | null;
   trailer_key?: string | null;
+  media_type?: MediaType;
 }
 
 export default function MovieListView({ listType, onBack }: { listType: 'Watched' | 'Watchlist' | 'Pass', onBack: () => void }) {
@@ -37,6 +39,7 @@ export default function MovieListView({ listType, onBack }: { listType: 'Watched
   const [isTrailerLoading, setIsTrailerLoading] = useState(false);
   const [displayLimit, setDisplayLimit] = useState(36);
   const [sentimentFilter, setSentimentFilter] = useState<'all' | 'loved' | 'meh' | 'disliked' | 'unrated'>('all');
+  const [mediaFilter, setMediaFilter] = useState<MediaFilter>('all');
   const loadMoreRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -249,6 +252,7 @@ export default function MovieListView({ listType, onBack }: { listType: 'Watched
 
   useEffect(() => {
     setSentimentFilter('all');
+    setMediaFilter('all');
   }, [listType]);
 
   const handleUpdateSentiment = (movieId: string, nextSentiment: MovieSentiment | null) => {
@@ -286,9 +290,10 @@ export default function MovieListView({ listType, onBack }: { listType: 'Watched
     if (selectedGenres.length > 0) count++;
     if (minRating > 0 || maxRating < 10) count++;
     if (searchQuery.trim()) count++;
+    if (mediaFilter !== 'all') count++;
     if (listType === 'Watched' && sentimentFilter !== 'all') count++;
     return count;
-  }, [yearFrom, yearTo, selectedGenres, minRating, maxRating, searchQuery, listType, sentimentFilter]);
+  }, [yearFrom, yearTo, selectedGenres, minRating, maxRating, searchQuery, mediaFilter, listType, sentimentFilter]);
 
   const clearFilters = () => {
     setYearFrom('');
@@ -297,6 +302,7 @@ export default function MovieListView({ listType, onBack }: { listType: 'Watched
     setMinRating(0);
     setMaxRating(10);
     setSearchQuery('');
+    setMediaFilter('all');
     setSentimentFilter('all');
   };
 
@@ -312,6 +318,7 @@ export default function MovieListView({ listType, onBack }: { listType: 'Watched
 
   const filteredMovies = useMemo(() => {
     return movies.filter(m => {
+      if (mediaFilter !== 'all' && getMediaType(m) !== mediaFilter) return false;
       if (searchQuery && !m.title.toLowerCase().includes(searchQuery.toLowerCase())) return false;
       if (yearFrom && m.year < Number(yearFrom)) return false;
       if (yearTo && m.year > Number(yearTo)) return false;
@@ -332,12 +339,12 @@ export default function MovieListView({ listType, onBack }: { listType: 'Watched
       }
       return true;
     });
-  }, [movies, yearFrom, yearTo, selectedGenres, minRating, maxRating, searchQuery, listType, sentimentFilter]);
+  }, [movies, mediaFilter, yearFrom, yearTo, selectedGenres, minRating, maxRating, searchQuery, listType, sentimentFilter]);
 
   // Reset display count when filters or list type change
   useEffect(() => {
     setDisplayLimit(36);
-  }, [yearFrom, yearTo, selectedGenres, minRating, maxRating, searchQuery, listType, sentimentFilter]);
+  }, [mediaFilter, yearFrom, yearTo, selectedGenres, minRating, maxRating, searchQuery, listType, sentimentFilter]);
 
   // IntersectionObserver to incrementally load more cards as user scrolls (prevents rendering 500+ DOM nodes at once)
   useEffect(() => {
@@ -617,10 +624,10 @@ export default function MovieListView({ listType, onBack }: { listType: 'Watched
               &larr; Back to Profile
             </button>
             <h1 className="text-2xl sm:text-3xl font-display font-bold text-white leading-tight">
-              {listType === 'Watchlist' ? 'My Watchlist' : listType === 'Watched' ? 'Watched Movies' : 'Not Watched Movies'}
+              {listType === 'Watchlist' ? 'My Watchlist' : listType === 'Watched' ? 'Watched' : 'Not Watched'}
             </h1>
             <p className="text-white/50 text-xs sm:text-sm mt-0.5">
-              Showing {filteredMovies.length} of {movies.length} movies
+              Showing {filteredMovies.length} of {movies.length} {mediaFilter === 'tv' ? 'TV shows' : mediaFilter === 'movie' ? 'movies' : 'titles'}
             </p>
           </div>
           
@@ -663,31 +670,29 @@ export default function MovieListView({ listType, onBack }: { listType: 'Watched
           )}
         </AnimatePresence>
 
-        {/* Sentiment Filter Strip (Watched only) */}
-        {listType === 'Watched' && (
+        {/* Media Type + Sentiment Filter Bar */}
+        <div className="mb-4 flex flex-wrap items-center gap-3">
           <div
             role="group"
-            aria-label="Filter watched movies by rating"
-            className="mb-4 flex items-center gap-1.5 overflow-x-auto pb-1 custom-scrollbar"
+            aria-label="Filter collection by media type"
+            className="inline-flex items-center bg-white/[0.05] p-1 rounded-full border border-white/10 shrink-0"
           >
             {([
-              { value: 'all', label: 'All' },
-              { value: 'loved', label: 'Loved' },
-              { value: 'meh', label: 'Meh' },
-              { value: 'disliked', label: 'Disliked' },
-              { value: 'unrated', label: 'Unrated' },
-            ] as const).map(opt => {
-              const active = sentimentFilter === opt.value;
+              { value: 'all' as const, label: 'All' },
+              { value: 'movie' as const, label: 'Movies' },
+              { value: 'tv' as const, label: 'TV' },
+            ]).map((opt) => {
+              const active = mediaFilter === opt.value;
               return (
                 <button
                   key={opt.value}
                   type="button"
-                  onClick={() => setSentimentFilter(opt.value)}
+                  onClick={() => setMediaFilter(opt.value)}
                   aria-pressed={active}
-                  className={`px-3.5 py-1.5 rounded-full text-xs whitespace-nowrap transition-all cursor-pointer focus-visible:outline-2 focus-visible:outline-white/70 focus-visible:outline-offset-2 ${
+                  className={`px-3.5 py-1 rounded-full text-xs whitespace-nowrap transition-all cursor-pointer focus-visible:outline-2 focus-visible:outline-white/70 focus-visible:outline-offset-2 ${
                     active
-                      ? 'bg-white text-black font-semibold border border-white'
-                      : 'bg-white/[0.04] text-white/60 border border-white/10 hover:bg-white/[0.08] hover:text-white font-medium'
+                      ? 'bg-white text-black font-semibold shadow-sm'
+                      : 'text-white/55 hover:text-white font-medium'
                   }`}
                 >
                   {opt.label}
@@ -695,14 +700,55 @@ export default function MovieListView({ listType, onBack }: { listType: 'Watched
               );
             })}
           </div>
-        )}
+
+          {listType === 'Watched' && (
+            <div
+              role="group"
+              aria-label="Filter watched titles by rating"
+              className="flex items-center gap-1.5 overflow-x-auto pb-0.5 custom-scrollbar"
+            >
+              {([
+                { value: 'all', label: 'All' },
+                { value: 'loved', label: 'Loved' },
+                { value: 'meh', label: 'Meh' },
+                { value: 'disliked', label: 'Disliked' },
+                { value: 'unrated', label: 'Unrated' },
+              ] as const).map(opt => {
+                const active = sentimentFilter === opt.value;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    onClick={() => setSentimentFilter(opt.value)}
+                    aria-pressed={active}
+                    className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs whitespace-nowrap transition-all cursor-pointer focus-visible:outline-2 focus-visible:outline-white/70 focus-visible:outline-offset-2 ${
+                      active
+                        ? 'bg-white text-black font-semibold border border-white'
+                        : 'bg-white/[0.04] text-white/60 border border-white/10 hover:bg-white/[0.08] hover:text-white font-medium'
+                    }`}
+                  >
+                    {opt.value === 'loved' && (
+                      <Heart
+                        className={`w-3 h-3 shrink-0 ${
+                          active ? 'text-red-500 fill-red-500' : 'text-white/55'
+                        }`}
+                        aria-hidden="true"
+                      />
+                    )}
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
 
         {/* Search Input */}
         <div className="relative mb-6">
           <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-white/40 pointer-events-none" />
           <input
             type="text"
-            placeholder="Search by movie title..."
+            placeholder="Search by title..."
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             className="w-full bg-[#141414] border border-white/10 rounded-md pl-10 pr-10 py-2.5 text-sm text-white placeholder:text-white/40 outline-none focus:border-[#00dce5] transition-colors"
@@ -758,6 +804,11 @@ export default function MovieListView({ listType, onBack }: { listType: 'Watched
                     alt={movie.title ? `Poster for ${movie.title}` : "Movie poster"} 
                   />
                   <div className="absolute inset-0 bg-gradient-to-t from-black via-black/30 to-transparent opacity-90 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity" />
+                  {isTvMedia(movie) && (
+                    <span className="absolute top-1.5 left-1.5 z-10 pointer-events-none px-1.5 py-0.5 rounded bg-black/70 backdrop-blur-sm border border-white/15 text-[9px] font-semibold uppercase tracking-wider text-white/85 leading-none shadow-md">
+                      TV
+                    </span>
+                  )}
                   {listType === 'Watched' && <SentimentCornerBadge sentiment={movie.sentiment} />}
                   
                   <div className="absolute bottom-0 left-0 w-full p-3 translate-y-0 sm:translate-y-3 sm:group-hover:translate-y-0 transition-transform">
@@ -788,9 +839,10 @@ export default function MovieListView({ listType, onBack }: { listType: 'Watched
       {/* Selected Movie Modal */}
       <AnimatePresence>
         {selectedMovie && (() => {
+          const isTv = isTvMedia(selectedMovie);
           const imdbId = selectedMovie.imdb_id || (selectedMovie as any).imdbId;
           const imdbUrl = imdbId ? `https://www.imdb.com/title/${imdbId}/` : null;
-          const duration = movieExtra.duration || selectedMovie.duration || "120m";
+          const duration = movieExtra.duration || selectedMovie.duration || (isTv ? "" : "120m");
           const rawSynopsis = (selectedMovie.synopsis && selectedMovie.synopsis !== 'No synopsis available.') 
             ? selectedMovie.synopsis 
             : movieExtra.synopsis;
@@ -876,10 +928,15 @@ export default function MovieListView({ listType, onBack }: { listType: 'Watched
                         )}
 
                         <div className="flex flex-wrap items-center gap-2 text-xs text-white/60 mb-2">
-                          {selectedMovie.year && <span>{selectedMovie.year}</span>}
+                          {isTv && (
+                            <span className="text-[10px] font-medium uppercase tracking-wider px-1.5 py-0.5 rounded bg-white/10 text-white/70">
+                              TV
+                            </span>
+                          )}
+                          {selectedMovie.year > 0 && <span>{selectedMovie.year}</span>}
                           {duration && (
                             <>
-                              <span>•</span>
+                              {selectedMovie.year > 0 && <span>•</span>}
                               <span>{duration}</span>
                             </>
                           )}
@@ -1012,7 +1069,7 @@ export default function MovieListView({ listType, onBack }: { listType: 'Watched
                       </a>
                     ) : (
                       <a
-                        href={`https://www.themoviedb.org/movie/${selectedMovie.id}`}
+                        href={getTmdbWebUrl(selectedMovie)}
                         target="_blank"
                         rel="noopener noreferrer"
                         style={{ backgroundColor: 'rgb(3, 37, 65)' }}

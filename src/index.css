@@ -155,3 +155,35 @@ dialog.filters-dialog[open]:where(:not([data-closing])) {
     transition-duration: 0.1s;
   }
 }
+
+@keyframes poster-drift-up {
+  from {
+    transform: translate3d(0, 0, 0);
+  }
+  to {
+    transform: translate3d(0, -50%, 0);
+  }
+}
+
+@keyframes poster-drift-down {
+  from {
+    transform: translate3d(0, -50%, 0);
+  }
+  to {
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.poster-drift-up,
+.poster-drift-down {
+  will-change: transform;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .poster-drift-up {
+    animation: poster-drift-up 46s linear infinite;
+  }
+  .poster-drift-down {
+    animation: poster-drift-down 56s linear infinite;
+  }
+}

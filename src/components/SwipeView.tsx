@@ -1,10 +1,11 @@
 import { useState, useEffect, useRef, useCallback } from "react";
-import { motion, useMotionValue, useTransform, useAnimation, AnimatePresence, useReducedMotion } from "motion/react";
+import { motion, useMotionValue, useTransform, useAnimation, AnimatePresence, LayoutGroup, useReducedMotion } from "motion/react";
 import { Star, ArrowLeft, ArrowRight, ArrowUp, ArrowDown, X, RotateCcw, Play, SlidersHorizontal, Heart, Meh, ThumbsDown } from "lucide-react";
 import { onAuthStateChanged, type User } from "firebase/auth";
 import { extractDominantColor } from "../lib/color";
 import { fetchWithUser } from "../lib/api";
 import { auth } from "../lib/firebase";
+import { isTvMedia, getTmdbWebUrl, type MediaType } from "../lib/media";
 import { usePageMetaOverride } from "../hooks/usePageMeta";
 import WatchProviders from "./WatchProviders";
 import type { MovieSentiment } from "./SentimentPicker";
@@ -13,6 +14,7 @@ import SwipeFiltersModal, {
   DEFAULT_SWIPE_FILTERS,
   countActiveSwipeFilters,
   buildMoviesQueryUrl,
+  getValidGenreIdsForMediaType,
 } from "./SwipeFiltersModal";
 interface Movie {
   id: string;
@@ -25,6 +27,7 @@ interface Movie {
   rating: number;
   imdb_id?: string | null;
   trailer_key?: string | null;
+  media_type?: MediaType;
 }
 
 type SwipeAction = 'Watched' | 'Pass' | 'Watchlist' | 'Not Interested';
@@ -38,11 +41,12 @@ interface SwipeHistoryEntry {
 
 const MAX_UNDO_HISTORY = 15;
 
-const getFiltersKey = (filters: SwipeFilters): string =>
+const getFiltersKey = (filters: SwipeFilters, mediaType: MediaType): string =>
   JSON.stringify({
+    mediaType,
     genres: [...filters.genres].sort((a, b) => a - b),
     decade: filters.decade,
-    runtime: filters.runtime,
+    runtime: mediaType === "movie" ? filters.runtime : null,
     minRating: filters.minRating,
   });
 
@@ -55,13 +59,14 @@ const getAuthKey = (user: User | null): string | null => {
   return null;
 };
 
+let cachedMediaType: MediaType = "movie";
 let cachedMovies: Movie[] = [];
 let cachedCurrentIndex: number = 0;
 let cachedPage: number = 1;
 let cachedLastFetchedPage: number = 0;
 let cachedSwipeHistory: SwipeHistoryEntry[] = [];
 let cachedFilters: SwipeFilters = { ...DEFAULT_SWIPE_FILTERS, genres: [] };
-let cachedFilterKey: string = getFiltersKey(DEFAULT_SWIPE_FILTERS);
+let cachedFilterKey: string = getFiltersKey(DEFAULT_SWIPE_FILTERS, "movie");
 let cachedAuthKey: string | null = null;
 let cachedExhausted: boolean = false;
 const cachedInFlightSwipes = new Map<string, Promise<any>>();
@@ -80,14 +85,18 @@ export default function SwipeView({
   onColorExtracted: (color: string) => void;
   isSearchOpen?: boolean;
 }) {
+  const prefersReducedMotion = useReducedMotion();
   const initialAuthKey = getAuthKey(auth.currentUser);
-  const initialFilterKey = getFiltersKey(cachedFilters);
+  const initialMediaType: MediaType = cachedMediaType;
+  const initialFilterKey = getFiltersKey(cachedFilters, initialMediaType);
   const hasInitialCache =
     cachedMovies.length > 0 &&
+    cachedMediaType === initialMediaType &&
     cachedFilterKey === initialFilterKey &&
     cachedAuthKey !== null &&
     cachedAuthKey === initialAuthKey;
 
+  const [mediaType, setMediaType] = useState<MediaType>(() => initialMediaType);
   const [authUserKey, setAuthUserKey] = useState<string | null>(initialAuthKey);
   const [authResolved, setAuthResolved] = useState<boolean>(initialAuthKey !== null);
   const [movies, setMovies] = useState<Movie[]>(() => (hasInitialCache ? cachedMovies : []));
@@ -119,6 +128,7 @@ export default function SwipeView({
   } | null>(null);
 
   const inFlightSwipesRef = useRef<Map<string, Promise<any>>>(cachedInFlightSwipes);
+  const mediaTypeRef = useRef<MediaType>(mediaType);
   const moviesRef = useRef<Movie[]>(movies);
   const swipeHistoryRef = useRef<SwipeHistoryEntry[]>(swipeHistory);
   const currentIndexRef = useRef<number>(currentIndex);
@@ -145,6 +155,11 @@ export default function SwipeView({
     const unsubscribe = onAuthStateChanged(auth, syncAuth);
     return unsubscribe;
   }, []);
+
+  useEffect(() => {
+    mediaTypeRef.current = mediaType;
+    cachedMediaType = mediaType;
+  }, [mediaType]);
 
   useEffect(() => {
     moviesRef.current = movies;
@@ -254,13 +269,66 @@ export default function SwipeView({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [selectedMovie, activeTrailerKey, isSearchOpen]);
 
-  const activeFilterKey = getFiltersKey(activeFilters);
+  const activeFilterKey = getFiltersKey(activeFilters, mediaType);
+
+  const handleMediaTypeChange = useCallback((nextType: MediaType) => {
+    if (nextType === mediaTypeRef.current) return;
+
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+    fetchRequestIdRef.current += 1;
+    isFetchingRef.current = false;
+
+    mediaTypeRef.current = nextType;
+    cachedMediaType = nextType;
+    setMediaType(nextType);
+
+    // Preserve compatible era/rating/shared genres; drop incompatible genre IDs and movie-only runtime
+    const validGenreIds = getValidGenreIdsForMediaType(nextType);
+    const nextFilters: SwipeFilters = {
+      genres: activeFiltersRef.current.genres.filter((g) => validGenreIds.has(g)),
+      decade: activeFiltersRef.current.decade,
+      runtime: nextType === "tv" ? null : activeFiltersRef.current.runtime,
+      minRating: activeFiltersRef.current.minRating,
+    };
+    activeFiltersRef.current = nextFilters;
+    cachedFilters = { ...nextFilters, genres: [...nextFilters.genres] };
+    setActiveFilters(nextFilters);
+
+    if (sentimentTimerRef.current) {
+      clearTimeout(sentimentTimerRef.current);
+      sentimentTimerRef.current = null;
+    }
+    setSentimentPrompt(null);
+
+    moviesRef.current = [];
+    cachedMovies = [];
+    setMovies([]);
+    cachedCurrentIndex = 0;
+    currentIndexRef.current = 0;
+    setCurrentIndex(0);
+    cachedSwipeHistory = [];
+    swipeHistoryRef.current = [];
+    setSwipeHistory([]);
+    setRewindCard(null);
+    cachedExhausted = false;
+    setIsExhausted(false);
+    setFetchError(null);
+    setLoading(true);
+
+    cachedPage = 1;
+    cachedLastFetchedPage = 0;
+    lastFetchedPageRef.current = 0;
+    setPage(1);
+    setReloadNonce((n) => n + 1);
+  }, []);
 
   const handleApplyFilters = useCallback((nextFilters: SwipeFilters) => {
+    const currentMode = mediaTypeRef.current;
     const normalized: SwipeFilters = {
       genres: [...nextFilters.genres].sort((a, b) => a - b),
       decade: nextFilters.decade,
-      runtime: nextFilters.runtime,
+      runtime: currentMode === "tv" ? null : nextFilters.runtime,
       minRating: nextFilters.minRating,
     };
 
@@ -360,11 +428,12 @@ export default function SwipeView({
       }
     }
 
-    // Only skip the fetch if real movies are already cached for this exact user + filter key + page
+    // Only skip the fetch if real items are already cached for this exact user + mediaType + filter key + page
     const hasCachedDeckForCurrentQuery =
       moviesRef.current.length > 0 &&
       cachedMovies.length > 0 &&
       cachedAuthKey === authUserKey &&
+      cachedMediaType === mediaTypeRef.current &&
       cachedFilterKey === activeFilterKey;
 
     if (hasCachedDeckForCurrentQuery && page <= lastFetchedPageRef.current) {
@@ -388,19 +457,20 @@ export default function SwipeView({
       setLoading(true);
     }
 
-    const url = buildMoviesQueryUrl(page, activeFiltersRef.current);
+    const currentMode = mediaTypeRef.current;
+    const url = buildMoviesQueryUrl(page, activeFiltersRef.current, currentMode);
 
     fetchWithUser(url, { signal: controller.signal })
       .then((res) => {
         if (!res.ok) {
-          throw new Error(`Failed to fetch movies (${res.status})`);
+          throw new Error(`Failed to fetch ${currentMode === "tv" ? "TV shows" : "movies"} (${res.status})`);
         }
         return res.json();
       })
       .then((data) => {
         if (controller.signal.aborted || requestId !== fetchRequestIdRef.current) return;
         if (!Array.isArray(data)) {
-          throw new Error("Unexpected movies payload");
+          throw new Error("Unexpected deck payload");
         }
 
         if (shouldReplace) {
@@ -414,6 +484,7 @@ export default function SwipeView({
           }
           moviesRef.current = uniqueMovies;
           cachedMovies = uniqueMovies;
+          cachedMediaType = currentMode;
           cachedFilterKey = activeFilterKey;
           cachedAuthKey = authUserKey;
           setMovies(uniqueMovies);
@@ -439,6 +510,7 @@ export default function SwipeView({
           const updatedMovies = [...moviesRef.current, ...newMovies];
           moviesRef.current = updatedMovies;
           cachedMovies = updatedMovies;
+          cachedMediaType = currentMode;
           cachedFilterKey = activeFilterKey;
           cachedAuthKey = authUserKey;
           setMovies(updatedMovies);
@@ -463,8 +535,12 @@ export default function SwipeView({
         ) {
           return;
         }
-        console.error("Failed to fetch movies batch:", err);
-        setFetchError("Couldn't load movies right now. Please try again.");
+        console.error("Failed to fetch deck batch:", err);
+        setFetchError(
+          currentMode === "tv"
+            ? "Couldn't load TV shows right now. Please try again."
+            : "Couldn't load movies right now. Please try again."
+        );
       })
       .finally(() => {
         if (requestId === fetchRequestIdRef.current) {
@@ -482,7 +558,7 @@ export default function SwipeView({
       }
       isFetchingRef.current = false;
     };
-  }, [page, activeFilterKey, authUserKey, authResolved, reloadNonce]);
+  }, [page, activeFilterKey, mediaType, authUserKey, authResolved, reloadNonce]);
 
   const enqueueSwipeMutation = useCallback((movieId: string, task: () => Promise<any>) => {
     const prev = inFlightSwipesRef.current.get(movieId) ?? Promise.resolve();
@@ -682,8 +758,9 @@ export default function SwipeView({
 
   const stackMovies = movies.slice(currentIndex, currentIndex + 3);
   const canUndo = swipeHistory.length > 0;
-  const activeFilterCount = countActiveSwipeFilters(activeFilters);
+  const activeFilterCount = countActiveSwipeFilters(activeFilters, mediaType);
   const hasActiveFilters = activeFilterCount > 0;
+  const mediaLabelPlural = mediaType === "tv" ? "TV shows" : "movies";
 
   // Automatically request next batch if stack runs empty after consuming loaded cards
   useEffect(() => {
@@ -770,7 +847,7 @@ export default function SwipeView({
                           : 'bg-white/[0.06] text-white/65 hover:bg-white/15 hover:text-white'
                       }`}
                     >
-                      <Icon className={`w-3.5 h-3.5 ${active && value === 'loved' ? 'fill-current' : ''}`} aria-hidden="true" />
+                      <Icon className={`w-3.5 h-3.5 ${active && value === 'loved' ? 'text-red-500 fill-red-500' : ''}`} aria-hidden="true" />
                     </button>
                   );
                 })}
@@ -819,7 +896,7 @@ export default function SwipeView({
         </div>
       </div>
 
-      {/* Top Row: Left Filter Button + Mobile Swipe-Up Hint + Right Rewind Button */}
+      {/* Top Row: Left Filter Button + Centered Movies|TV Toggle + Right Rewind Button */}
       <div className="relative flex items-center justify-between gap-2 mb-2 shrink-0 min-h-[40px]">
         <button
           type="button"
@@ -843,14 +920,47 @@ export default function SwipeView({
           )}
         </button>
 
-        {!isLoadingDeck && !isErrorDeck && !isEmptyDeck ? (
-          <div className="flex-1 min-w-0 flex justify-center items-center gap-1.5 text-white/50 text-[11px] font-bold uppercase tracking-wider animate-pulse md:hidden">
-            <ArrowUp className="w-3.5 h-3.5 animate-bounce shrink-0" aria-hidden="true" />
-            <span className="truncate">Swipe up for watchlist</span>
+        <LayoutGroup id="swipe-media-toggle">
+          <div
+            role="group"
+            aria-label="Deck media type"
+            className="inline-flex items-center bg-white/[0.05] p-1 rounded-full border border-white/10 backdrop-blur-md"
+          >
+            {([
+              { value: "movie" as const, label: "Movies" },
+              { value: "tv" as const, label: "TV" },
+            ]).map((opt) => {
+              const active = mediaType === opt.value;
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  onClick={() => handleMediaTypeChange(opt.value)}
+                  aria-pressed={active}
+                  className={`relative px-3.5 sm:px-4 py-1.5 rounded-full text-xs tracking-wide transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-white/70 focus-visible:outline-offset-2 ${
+                    active
+                      ? "text-black font-semibold"
+                      : "text-white/55 hover:text-white font-medium"
+                  }`}
+                >
+                  {active && (
+                    <motion.span
+                      layoutId="swipeMediaTypePill"
+                      transition={
+                        prefersReducedMotion
+                          ? { duration: 0.01 }
+                          : { type: "spring", stiffness: 420, damping: 32 }
+                      }
+                      className="absolute inset-0 rounded-full bg-white shadow-sm"
+                      aria-hidden="true"
+                    />
+                  )}
+                  <span className="relative z-10">{opt.label}</span>
+                </button>
+              );
+            })}
           </div>
-        ) : (
-          <div className="flex-1" />
-        )}
+        </LayoutGroup>
 
         <button
           type="button"
@@ -868,6 +978,13 @@ export default function SwipeView({
         </button>
       </div>
 
+      {!isLoadingDeck && !isErrorDeck && !isEmptyDeck && (
+        <div className="flex md:hidden justify-center items-center gap-1 text-white/45 text-[10px] font-bold uppercase tracking-wider mb-1.5 shrink-0">
+          <ArrowUp className="w-3 h-3 animate-bounce shrink-0" aria-hidden="true" />
+          <span>Swipe up for watchlist</span>
+        </div>
+      )}
+
       {isLoadingDeck ? (
         <div className="flex-1 flex flex-col items-center justify-center">
           <motion.div 
@@ -876,12 +993,16 @@ export default function SwipeView({
             className="w-12 h-12 border-4 border-white/10 border-t-[#c9c6c5] rounded-full mb-3"
           />
           <p className="text-white/40 text-xs font-medium animate-pulse">
-            {hasActiveFilters ? "Finding movies matching your filters..." : "Loading fresh movies..."}
+            {hasActiveFilters
+              ? `Finding ${mediaLabelPlural} matching your filters...`
+              : `Loading fresh ${mediaLabelPlural}...`}
           </p>
         </div>
       ) : isErrorDeck ? (
         <div className="flex-1 flex flex-col items-center justify-center px-2 text-center">
-          <h2 className="text-xl font-display font-semibold text-white mb-2">Unable to load movies</h2>
+          <h2 className="text-xl font-display font-semibold text-white mb-2">
+            Unable to load {mediaLabelPlural}
+          </h2>
           <p className="text-white/55 text-sm mb-5 max-w-xs">
             {fetchError}
           </p>
@@ -909,8 +1030,8 @@ export default function SwipeView({
           <h2 className="text-2xl font-display font-bold mb-2">That's a wrap!</h2>
           <p className="text-white/60 mb-5 max-w-xs">
             {hasActiveFilters
-              ? "No more unseen movies match your current filters. Try resetting or widening them."
-              : "No movies currently in your queue. You can try loading more or head to the chat tab."}
+              ? `No more unseen ${mediaLabelPlural} match your current filters. Try resetting or widening them.`
+              : `No ${mediaLabelPlural} currently in your queue. You can try loading more or head to the chat tab.`}
           </p>
           <div className="flex flex-wrap items-center justify-center gap-2.5">
             {hasActiveFilters && (
@@ -955,7 +1076,7 @@ export default function SwipeView({
                 }}
                 className="px-5 py-2.5 bg-white/10 hover:bg-white/20 text-white rounded-full text-sm font-semibold transition-all border border-white/10 active:scale-95 flex items-center gap-2 cursor-pointer shadow-lg"
               >
-                <RotateCcw className="w-4 h-4" aria-hidden="true" /> Load Movies
+                <RotateCcw className="w-4 h-4" aria-hidden="true" /> {mediaType === "tv" ? "Load TV Shows" : "Load Movies"}
               </button>
             )}
           </div>
@@ -1034,9 +1155,22 @@ export default function SwipeView({
                 </div>
                 <div className="flex flex-wrap items-center justify-between gap-2.5 mb-6">
                   <div className="flex flex-wrap items-center gap-2 text-xs text-[#c9c6c5] font-medium">
-                    <span className="bg-white/5 py-1 px-3 rounded-full border border-white/10">{selectedMovie.year}</span>
-                    <span className="bg-white/5 py-1 px-3 rounded-full border border-white/10">{selectedMovie.duration || "120m"}</span>
-                    <span className="bg-white/5 py-1 px-3 rounded-full border border-white/10">{selectedMovie.genre}</span>
+                    {isTvMedia(selectedMovie) && (
+                      <span className="text-[10px] font-medium uppercase tracking-wider bg-white/10 text-white/75 py-1 px-2.5 rounded-full border border-white/10">
+                        TV
+                      </span>
+                    )}
+                    {selectedMovie.year > 0 && (
+                      <span className="bg-white/5 py-1 px-3 rounded-full border border-white/10">{selectedMovie.year}</span>
+                    )}
+                    {(selectedMovie.duration || !isTvMedia(selectedMovie)) && (
+                      <span className="bg-white/5 py-1 px-3 rounded-full border border-white/10">
+                        {selectedMovie.duration || "120m"}
+                      </span>
+                    )}
+                    {selectedMovie.genre && (
+                      <span className="bg-white/5 py-1 px-3 rounded-full border border-white/10">{selectedMovie.genre}</span>
+                    )}
                   </div>
                   <div className="flex items-center gap-2 shrink-0 ml-auto">
                     {currentTrailerKey && (
@@ -1059,7 +1193,7 @@ export default function SwipeView({
                       </a>
                     ) : (
                       <a
-                        href={`https://www.themoviedb.org/movie/${selectedMovie.id}`}
+                        href={getTmdbWebUrl(selectedMovie)}
                         target="_blank"
                         rel="noopener noreferrer"
                         style={{ backgroundColor: 'rgb(3, 37, 65)' }}
@@ -1134,6 +1268,7 @@ export default function SwipeView({
       {/* Swipe Deck Filters Modal / Bottom Sheet */}
       <SwipeFiltersModal
         isOpen={isFilterOpen}
+        mediaType={mediaType}
         filters={activeFilters}
         onClose={() => setIsFilterOpen(false)}
         onApply={handleApplyFilters}
@@ -1421,10 +1556,22 @@ function Card({
               <span className="text-xs font-bold">{movie.rating}</span>
             </div>
           </div>
-          <div className="flex items-center gap-2 mb-3 text-sm text-white/60">
-            <span>{movie.year}</span>
-            <span className="w-1 h-1 rounded-full bg-white/20" />
-            <span>{movie.genre}</span>
+          <div className="flex items-center gap-2 mb-3 text-sm text-white/60 min-w-0">
+            {movie.year > 0 && <span className="shrink-0">{movie.year}</span>}
+            {isTvMedia(movie) && (
+              <>
+                {movie.year > 0 && <span className="w-1 h-1 rounded-full bg-white/25 shrink-0" aria-hidden="true" />}
+                <span className="shrink-0 text-[10px] font-medium uppercase tracking-wider px-1.5 py-0.5 rounded bg-white/10 text-white/75 leading-none">
+                  TV
+                </span>
+              </>
+            )}
+            {movie.genre && (
+              <>
+                {(movie.year > 0 || isTvMedia(movie)) && <span className="w-1 h-1 rounded-full bg-white/25 shrink-0" aria-hidden="true" />}
+                <span className="truncate">{movie.genre}</span>
+              </>
+            )}
           </div>
           <p className="text-sm text-white/80 line-clamp-2 leading-relaxed">
             {movie.synopsis}

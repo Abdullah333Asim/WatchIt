@@ -21,7 +21,8 @@ export const movies = pgTable('movies', {
   posterUrl: text('poster_url'),
   rating: real('rating'),
   imdbId: text('imdb_id'),
-  trailerKey: text('trailer_key')
+  trailerKey: text('trailer_key'),
+  mediaType: text('media_type').notNull().default('movie')
 });
 
 export const swipes = pgTable('swipes', {

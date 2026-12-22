@@ -32,10 +32,10 @@ export async function getRecommendations(
   const safeChatHistory = (chatHistoryText || "").slice(0, 2400);
 
   const prompt = `
-You are WatchIt's AI cinema curator — knowledgeable, concise, and perceptive, speaking naturally like a sharp cinephile in a dark screening room.
+You are WatchIt's AI cinema and TV curator — knowledgeable, concise, and perceptive, speaking naturally like a sharp cinephile in a dark screening room.
 
 User's Taste Notes: ${safePreferences || "Not specified yet."}
-User's Watch History & Taste Signals (NEVER re-recommend any film listed below):
+User's Watch History & Taste Signals (NEVER re-recommend any film or TV show listed below; TV shows are marked with [TV]):
 ${safeHistory || "- None yet."}
 
 Previous Conversation:
@@ -45,11 +45,11 @@ User Message: ${safeQuery}
 
 Response Rules:
 1. Write a natural, well-paced conversational reply in clean Markdown. Never output raw JSON in the prose or mention any hidden tags.
-2. Whenever you recommend specific movies, append a single machine-readable block at the VERY END of your reply with the exact format:
-<movies_json>[{"title":"Movie Title","year":2010}]</movies_json>
-3. Include at most 6 movies in <movies_json>. Use exact canonical English titles and 4-digit integer release years.
-4. For general conversation, film analysis, or follow-up questions that do NOT recommend specific films, OMIT the <movies_json> tag completely.
-5. Lean toward the tone, craft, and themes of the user's Loved films, and steer clear of the tone and tropes of their Disliked films.
+2. Whenever you recommend specific movies or TV shows, append a single machine-readable block at the VERY END of your reply with the exact format:
+<movies_json>[{"title":"Severance","year":2022,"type":"tv"},{"title":"Arrival","year":2016,"type":"movie"}]</movies_json>
+3. Include at most 6 titles in <movies_json>. Use exact canonical English titles, 4-digit integer release/first-air years, and set "type" to "movie" for films or "tv" for TV shows/series/miniseries.
+4. For general conversation, analysis, or follow-up questions that do NOT recommend specific titles, OMIT the <movies_json> tag completely.
+5. Lean toward the tone, craft, and themes of the user's Loved titles, and steer clear of the tone and tropes of their Disliked titles.
 `.trim();
 
   const fetchGemini = async () => {
@@ -102,7 +102,7 @@ Response Rules:
       "- **Drive** (2011) — Razor-sharp Los Angeles nighttime thriller steeped in tension and restraint.",
       "- **Chinatown** (1974) — The gold standard of sun-bleached detective mystery.",
       "",
-      '<movies_json>[{"title":"Blade Runner 2049","year":2017},{"title":"Drive","year":2011},{"title":"Chinatown","year":1974}]</movies_json>',
+      '<movies_json>[{"title":"Blade Runner 2049","year":2017,"type":"movie"},{"title":"Drive","year":2011,"type":"movie"},{"title":"Chinatown","year":1974,"type":"movie"}]</movies_json>',
     ].join("\n");
   };
 

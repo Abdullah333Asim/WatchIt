@@ -50,13 +50,13 @@ export function SentimentCornerBadge({
   const label = sentiment === "loved" ? "Loved" : "Disliked";
   return (
     <div
-      className="absolute top-1.5 right-1.5 z-10 pointer-events-none w-6 h-6 rounded-full bg-black/70 backdrop-blur-sm border border-white/15 flex items-center justify-center shadow-md"
+      className="absolute top-1.5 right-1.5 z-10 pointer-events-none w-6 h-6 rounded-full bg-black/75 backdrop-blur-sm border border-white/10 flex items-center justify-center shadow-md"
       role="img"
       aria-label={label}
       title={label}
     >
       {sentiment === "loved" ? (
-        <Heart className="w-3 h-3 text-white fill-white" aria-hidden="true" />
+        <Heart className="w-3 h-3 text-red-500 fill-red-500" aria-hidden="true" />
       ) : (
         <ThumbsDown className="w-3 h-3 text-white/85" aria-hidden="true" />
       )}
@@ -130,7 +130,7 @@ export default function SentimentPicker({
             >
               <Icon
                 className={`w-3.5 h-3.5 shrink-0 ${
-                  active && optionValue === "loved" ? "fill-current" : ""
+                  active && optionValue === "loved" ? "text-red-500 fill-red-500" : ""
                 }`}
                 aria-hidden="true"
               />

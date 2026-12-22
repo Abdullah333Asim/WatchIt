@@ -8,15 +8,20 @@ import { randomUUID } from "crypto";
 import { requireAuth, AuthRequest } from "./server/middleware";
 import {
   loadPopularMovies,
+  loadPopularTvShows,
   fetchMovieTrailer,
   fetchMovieCredits,
   fetchMovieWatchProviders,
   discoverFilteredMovies,
+  discoverFilteredTvShows,
   searchTMDBMovies,
   ensureMovieInDb,
   enrichChatMovies,
+  parseMediaId,
   DiscoverDecade,
   MovieDiscoverFilters,
+  type MediaType,
+  type SearchMediaFilter,
   type SearchTMDBMovie,
   type ChatMovieRef,
 } from "./server/tmdb";
@@ -52,6 +57,35 @@ export function createApp() {
       checks.database = `error: ${e.message}`;
     }
     res.json(checks);
+  });
+
+  // Public poster wall for the unauthenticated login showcase
+  app.get("/api/public/posters", async (_req, res) => {
+    try {
+      const result = await db.execute(sql`
+        SELECT poster_url
+        FROM movies
+        WHERE poster_url IS NOT NULL
+          AND poster_url != ''
+          AND poster_url LIKE 'http%'
+        ORDER BY rating DESC NULLS LAST
+        LIMIT 24
+      `);
+      const rows = (result.rows || result) as any[];
+      const posters = Array.from(
+        new Set(
+          rows
+            .map((r) => (typeof r?.poster_url === "string" ? r.poster_url.trim() : ""))
+            .filter((url) => url.length > 0)
+        )
+      );
+      res.setHeader("Cache-Control", "public, max-age=3600");
+      res.json({ posters });
+    } catch (error) {
+      console.error("Get public posters error", error);
+      res.setHeader("Cache-Control", "public, max-age=300");
+      res.json({ posters: [] });
+    }
   });
 
   // Guest Auth Routes
@@ -128,8 +162,12 @@ export function createApp() {
     if (!TMDB_API_KEY) {
       return res.json([]);
     }
+    const { mediaType, tmdbId } = parseMediaId(id);
+    if (!tmdbId) {
+      return res.json([]);
+    }
     try {
-      const resp = await fetch(`https://api.themoviedb.org/3/movie/${encodeURIComponent(id)}/reviews?api_key=${TMDB_API_KEY}&language=en-US&page=1`);
+      const resp = await fetch(`https://api.themoviedb.org/3/${mediaType}/${encodeURIComponent(tmdbId)}/reviews?api_key=${TMDB_API_KEY}&language=en-US&page=1`);
       if (!resp.ok) return res.json([]);
       const data = await resp.json();
       if (data.results && data.results.length > 0) {
@@ -218,11 +256,20 @@ export function createApp() {
   app.get("/api/movies/:id", requireAuth, async (req, res) => {
     const { id } = req.params;
     try {
-      const movieRow = (await db.execute(sql`SELECT * FROM movies WHERE id = ${id}`)).rows?.[0] as any;
-      if (movieRow) {
-        return res.json(movieRow);
+      let movieRow = (await db.execute(sql`SELECT * FROM movies WHERE id = ${id}`)).rows?.[0] as any;
+      if (!movieRow) {
+        const ensured = await ensureMovieInDb(id);
+        if (ensured) {
+          movieRow = (await db.execute(sql`SELECT * FROM movies WHERE id = ${id}`)).rows?.[0] as any;
+        }
       }
-      res.status(404).json({ error: "Movie not found" });
+      if (movieRow) {
+        return res.json({
+          ...movieRow,
+          media_type: movieRow.media_type === 'tv' || String(movieRow.id).startsWith('tv-') ? 'tv' : 'movie',
+        });
+      }
+      res.status(404).json({ error: "Title not found" });
     } catch (error) {
       console.error("Get movie error", error);
       res.status(500).json({ error: "Internal server error" });
@@ -232,6 +279,8 @@ export function createApp() {
   app.get("/api/movies", requireAuth, async (req, res) => {
     const userId = (req as AuthRequest).user!.uid;
     const page = parseInt(req.query.page as string) || 1;
+    const rawMediaType = typeof req.query.mediaType === 'string' ? req.query.mediaType.trim().toLowerCase() : 'movie';
+    const mediaType: MediaType = rawMediaType === 'tv' ? 'tv' : 'movie';
 
     const VALID_DECADES = new Set<DiscoverDecade>([
       '2020s',
@@ -267,14 +316,16 @@ export function createApp() {
       : undefined;
 
     const parsedMaxRuntime = typeof req.query.maxRuntime === 'string' ? parseInt(req.query.maxRuntime, 10) : NaN;
-    const maxRuntime = Number.isInteger(parsedMaxRuntime) && parsedMaxRuntime >= 40 && parsedMaxRuntime <= 400
-      ? parsedMaxRuntime
-      : undefined;
+    const maxRuntime =
+      mediaType === 'movie' && Number.isInteger(parsedMaxRuntime) && parsedMaxRuntime >= 40 && parsedMaxRuntime <= 400
+        ? parsedMaxRuntime
+        : undefined;
 
     const parsedMinRuntime = typeof req.query.minRuntime === 'string' ? parseInt(req.query.minRuntime, 10) : NaN;
-    const minRuntime = Number.isInteger(parsedMinRuntime) && parsedMinRuntime >= 40 && parsedMinRuntime <= 400
-      ? parsedMinRuntime
-      : undefined;
+    const minRuntime =
+      mediaType === 'movie' && Number.isInteger(parsedMinRuntime) && parsedMinRuntime >= 40 && parsedMinRuntime <= 400
+        ? parsedMinRuntime
+        : undefined;
 
     const parsedMinRating = typeof req.query.minRating === 'string' ? parseFloat(req.query.minRating) : NaN;
     const minRating = Number.isFinite(parsedMinRating) && parsedMinRating > 0 && parsedMinRating <= 10
@@ -310,17 +361,25 @@ export function createApp() {
           ...(minRating !== undefined ? { minRating } : {}),
         };
 
-        const discovered = await discoverFilteredMovies(page, filters, excludedIds);
+        const discovered =
+          mediaType === 'tv'
+            ? await discoverFilteredTvShows(page, filters, excludedIds)
+            : await discoverFilteredMovies(page, filters, excludedIds);
         return res.json(discovered);
       }
 
-      await loadPopularMovies(page);
+      if (mediaType === 'tv') {
+        await loadPopularTvShows(page);
+      } else {
+        await loadPopularMovies(page);
+      }
 
       // Smart Cooldown: Exclude Watched, Watchlist, Not Interested permanently,
       // and exclude 'Pass' ("Not Watched") swiped within the last 7 days.
       let moviesResult = await db.execute(sql`
         SELECT * FROM movies 
-        WHERE id NOT IN (
+        WHERE media_type = ${mediaType}
+        AND id NOT IN (
           SELECT movie_id FROM swipes 
           WHERE user_id = ${userId} 
           AND (
@@ -333,13 +392,18 @@ export function createApp() {
       `);
       let rows = (moviesResult.rows || moviesResult) as any[];
 
-      // If user has swiped most movies in DB, auto-load subsequent TMDB pages to stock fresh movies!
+      // If user has swiped most titles in DB, auto-load subsequent TMDB pages to stock fresh items!
       if (rows.length < 10) {
         for (let p = page + 1; p <= page + 3; p++) {
-          await loadPopularMovies(p);
+          if (mediaType === 'tv') {
+            await loadPopularTvShows(p);
+          } else {
+            await loadPopularMovies(p);
+          }
           moviesResult = await db.execute(sql`
             SELECT * FROM movies 
-            WHERE id NOT IN (
+            WHERE media_type = ${mediaType}
+            AND id NOT IN (
               SELECT movie_id FROM swipes 
               WHERE user_id = ${userId} 
               AND (
@@ -356,11 +420,12 @@ export function createApp() {
       }
 
       // Fallback: If still under 10 (user has swiped through all available TMDB pages),
-      // recycle older 'Pass' movies so the deck stays alive! (Never recycles Watched/Watchlist/Not Interested).
+      // recycle older 'Pass' items of the same media_type so the deck stays alive! (Never recycles Watched/Watchlist/Not Interested).
       if (rows.length < 10) {
         const fallbackResult = await db.execute(sql`
           SELECT * FROM movies 
-          WHERE id NOT IN (
+          WHERE media_type = ${mediaType}
+          AND id NOT IN (
             SELECT movie_id FROM swipes 
             WHERE user_id = ${userId} 
             AND action IN ('Watched', 'Watchlist', 'Not Interested')
@@ -404,13 +469,16 @@ export function createApp() {
   app.get("/api/search", requireAuth, async (req, res) => {
     const userId = (req as AuthRequest).user!.uid;
     const rawQuery = typeof req.query.q === "string" ? req.query.q.trim() : "";
+    const rawType = typeof req.query.type === "string" ? req.query.type.trim().toLowerCase() : "all";
+    const searchType: SearchMediaFilter =
+      rawType === "movie" || rawType === "tv" ? rawType : "all";
 
     if (rawQuery.length < 2) {
       return res.json({ results: [] });
     }
 
     try {
-      const tmdbResults = await searchTMDBMovies(rawQuery);
+      const tmdbResults = await searchTMDBMovies(rawQuery, searchType);
       if (tmdbResults.length === 0) {
         return res.json({ results: [] });
       }
@@ -639,7 +707,9 @@ export function createApp() {
             m.poster_url, 
             m.rating, 
             m.imdb_id, 
-            m.trailer_key, s.sentiment, 
+            m.trailer_key,
+            m.media_type,
+            s.sentiment, 
             s.action 
           FROM swipes s 
           JOIN movies m ON s.movie_id = m.id 
@@ -669,6 +739,7 @@ export function createApp() {
         counts,
         history: history.map((h: any) => ({
           ...h,
+          media_type: h.media_type === 'tv' || String(h.id).startsWith('tv-') ? 'tv' : 'movie',
           sentiment: h.action === 'Watched' ? normalizeStoredSentiment(h.sentiment) : null
         }))
       });
@@ -740,8 +811,14 @@ export function createApp() {
         ? parseFloat(raw.rating.toFixed(1))
         : 0;
 
+    const idStr = String(id);
+    const media_type: MediaType =
+      raw?.media_type === "tv" || raw?.type === "tv" || idStr.startsWith("tv-")
+        ? "tv"
+        : "movie";
+
     return {
-      id: String(id),
+      id: idStr,
       title,
       year,
       genre: genresList.join(", ") || (typeof raw?.genre === "string" && raw.genre.trim() ? raw.genre.trim() : "Unknown"),
@@ -754,6 +831,7 @@ export function createApp() {
       rating,
       imdb_id: typeof raw?.imdb_id === "string" ? raw.imdb_id : null,
       trailer_key: typeof raw?.trailer_key === "string" ? raw.trailer_key : null,
+      media_type,
     };
   };
 
@@ -762,6 +840,8 @@ export function createApp() {
   ): { cleanText: string; refs: ChatMovieRef[] } => {
     const refs: ChatMovieRef[] = [];
     const text = typeof rawReply === "string" ? rawReply : "";
+    const parseRefType = (rawType: unknown): MediaType =>
+      typeof rawType === "string" && rawType.trim().toLowerCase() === "tv" ? "tv" : "movie";
 
     // Backwards-safety: if a fallback model returned JSON { reply, recommendations }, unwrap cleanly
     const trimmed = text.trim();
@@ -781,6 +861,7 @@ export function createApp() {
                 refs.push({
                   title: rec.title.trim(),
                   ...(yr && Number.isInteger(yr) ? { year: yr } : {}),
+                  type: parseRefType(rec.type ?? rec.media_type),
                 });
               }
             }
@@ -812,6 +893,7 @@ export function createApp() {
             refs.push({
               title: item.title.trim(),
               ...(yr && Number.isInteger(yr) ? { year: yr } : {}),
+              type: parseRefType(item.type ?? item.media_type),
             });
           }
         }
@@ -910,6 +992,7 @@ export function createApp() {
           duration: movies.duration,
           imdbId: movies.imdbId,
           trailerKey: movies.trailerKey,
+          mediaType: movies.mediaType,
         })
         .from(movies)
         .where(inArray(movies.id, allIds)),
@@ -929,8 +1012,13 @@ export function createApp() {
     return movieLists.map((list) =>
       list.map((m) => {
         const stored = storedById.get(m.id);
+        const resolvedMediaType: MediaType =
+          m.media_type === "tv" || stored?.mediaType === "tv" || String(m.id).startsWith("tv-")
+            ? "tv"
+            : "movie";
         return {
           ...m,
+          media_type: resolvedMediaType,
           duration: stored?.duration || m.duration,
           imdb_id: stored?.imdbId || m.imdb_id,
           trailer_key: stored?.trailerKey || m.trailer_key,
@@ -1066,7 +1154,7 @@ export function createApp() {
     try {
       const user = (await db.select({ tasteDna: users.tasteDna }).from(users).where(eq(users.id, userId))).at(0) as any;
       const historyResult = await db.execute(sql`
-        SELECT m.title, m.year, s.action, s.sentiment
+        SELECT m.id, m.title, m.year, m.media_type, s.action, s.sentiment
         FROM movies m
         JOIN swipes s ON m.id = s.movie_id
         WHERE s.user_id = ${userId}
@@ -1075,8 +1163,10 @@ export function createApp() {
       `);
       const history = (historyResult.rows || historyResult) as any[];
       
-      const fmtTitle = (h: any, suffix = "") =>
-        `${h.title}${Number(h.year) > 0 ? ` (${h.year})` : ""}${suffix}`;
+      const fmtTitle = (h: any, suffix = "") => {
+        const isTv = h.media_type === "tv" || String(h.id || "").startsWith("tv-");
+        return `${h.title}${Number(h.year) > 0 ? ` (${h.year})` : ""}${isTv ? " [TV]" : ""}${suffix}`;
+      };
       const lovedTitles = history
         .filter((h) => h.action === "Watched" && normalizeStoredSentiment(h.sentiment) === "loved")
         .slice(0, 60)
@@ -1103,7 +1193,7 @@ export function createApp() {
         .map((h) => fmtTitle(h));
 
       const historyStr = [
-        `- Loved (strong positive signal — recommend more films with similar tone, craft, and themes; do not re-recommend): ${lovedTitles.length ? lovedTitles.join(", ") : "None yet"}`,
+        `- Loved (strong positive signal — recommend more films/shows with similar tone, craft, and themes; do not re-recommend): ${lovedTitles.length ? lovedTitles.join(", ") : "None yet"}`,
         `- Disliked (strong negative signal — actively avoid similar tone, pacing, or tropes; do not re-recommend): ${dislikedTitles.length ? dislikedTitles.join(", ") : "None yet"}`,
         `- Watched (Neutral / Unrated / Meh — already seen; do not re-recommend): ${neutralWatchedTitles.length ? neutralWatchedTitles.join(", ") : "None yet"}`,
         `- Watchlist (already queued — mild positive taste signal; do not re-recommend): ${watchlistTitles.length ? watchlistTitles.join(", ") : "None yet"}`,

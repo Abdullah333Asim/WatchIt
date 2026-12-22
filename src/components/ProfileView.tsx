@@ -3,6 +3,7 @@ import { motion, AnimatePresence } from "motion/react";
 import { User, Fingerprint, ChevronRight, Moon, Tv, Shield, Play, X } from "lucide-react";
 import { fetchWithUser } from "../lib/api";
 import { logout } from "../lib/firebase.ts";
+import { isTvMedia, getMediaType, getTmdbWebUrl, type MediaFilter } from "../lib/media";
 import StarRating from "./StarRating";
 import { usePageMetaOverride } from "../hooks/usePageMeta";
 import WatchProviders from "./WatchProviders";
@@ -16,6 +17,7 @@ const matchesListType = (action: string | undefined | null, type: 'Watched' | 'W
 export default function ProfileView({ onViewList, isActive = true }: { onViewList: (type: 'Watched' | 'Watchlist' | 'Pass') => void; isActive?: boolean }) {
   const [profile, setProfile] = useState<any>(null);
   const [loading, setLoading] = useState(true);
+  const [mediaFilter, setMediaFilter] = useState<MediaFilter>('all');
   const [isEditing, setIsEditing] = useState(() => {
     return !!window.history.state?.profileEditing;
   });
@@ -406,12 +408,21 @@ export default function ProfileView({ onViewList, isActive = true }: { onViewLis
   };
 
   const renderMovieList = (title: string, actionType: 'Watchlist' | 'Watched' | 'Pass') => {
-    const list = profile?.history ? profile.history.filter((h: any) => matchesListType(h.action, actionType)) : [];
-    const count = actionType === 'Watched'
-      ? (profile?.counts?.watched ?? list.length)
-      : actionType === 'Pass'
-      ? (profile?.counts?.pass ?? list.length)
-      : (profile?.counts?.watchlist ?? list.length);
+    const list = profile?.history
+      ? profile.history.filter(
+          (h: any) =>
+            matchesListType(h.action, actionType) &&
+            (mediaFilter === 'all' || getMediaType(h) === mediaFilter)
+        )
+      : [];
+    const count =
+      mediaFilter === 'all'
+        ? actionType === 'Watched'
+          ? (profile?.counts?.watched ?? list.length)
+          : actionType === 'Pass'
+          ? (profile?.counts?.pass ?? list.length)
+          : (profile?.counts?.watchlist ?? list.length)
+        : list.length;
 
     if (actionType === 'Pass' && count === 0) return null;
     const showViewAllCard = list.length > cols;
@@ -424,11 +435,21 @@ export default function ProfileView({ onViewList, isActive = true }: { onViewLis
           <h2 className="text-xl md:text-2xl font-display font-bold text-[#c9c6c5] flex items-center gap-2"><span>{title}</span> <span className="text-sm font-normal text-white/40">({count})</span></h2>
           <button onClick={() => onViewList(actionType)} className="text-sm font-bold text-[#c9c6c5] hover:underline">View All</button>
         </div>
+        {displayList.length === 0 ? (
+          <p className="text-xs text-white/35 py-2">
+            No {mediaFilter === 'tv' ? 'TV shows' : mediaFilter === 'movie' ? 'movies' : 'titles'} in {title.toLowerCase()} yet.
+          </p>
+        ) : (
         <div className="grid grid-cols-4 sm:grid-cols-5 md:grid-cols-6 lg:grid-cols-8 gap-3 sm:gap-4">
           {displayList.map((movie: any) => (
             <div key={movie.id} onClick={() => handleSelectMovie(movie)} className="group relative aspect-[2/3] rounded-md overflow-hidden cursor-pointer transform hover:scale-[1.02] transition-all duration-300 shadow-xl border border-white/5">
-              <img src={movie.poster_url || undefined} loading="lazy" decoding="async" className="w-full h-full object-cover" alt={movie.title ? `Poster for ${movie.title}` : "Movie poster"} />
+              <img src={movie.poster_url || undefined} loading="lazy" decoding="async" className="w-full h-full object-cover" alt={movie.title ? `Poster for ${movie.title}` : "Poster"} />
               <div className="absolute inset-0 bg-gradient-to-t from-black via-black/20 to-transparent" />
+              {isTvMedia(movie) && (
+                <span className="absolute top-1.5 left-1.5 z-10 pointer-events-none px-1.5 py-0.5 rounded bg-black/70 backdrop-blur-sm border border-white/15 text-[9px] font-semibold uppercase tracking-wider text-white/85 leading-none shadow-md">
+                  TV
+                </span>
+              )}
               {actionType === 'Watched' && <SentimentCornerBadge sentiment={movie.sentiment} />}
               <div className="absolute bottom-0 left-0 w-full p-2 glass-panel !border-0 !rounded-none translate-y-2 group-hover:translate-y-0 transition-transform">
                 <h3 className="text-[10px] sm:text-xs font-bold text-white truncate px-1">{movie.title}</h3>
@@ -437,7 +458,7 @@ export default function ProfileView({ onViewList, isActive = true }: { onViewLis
           ))}
           {showViewAllCard && (
             <div onClick={() => onViewList(actionType)} className="group relative aspect-[2/3] rounded-md overflow-hidden cursor-pointer transform hover:scale-[1.02] transition-all duration-300 shadow-xl border border-white/5 bg-[#1c1b1b] flex flex-col items-center justify-center">
-               <img src={list[cols - 1].poster_url || undefined} loading="lazy" decoding="async" className="w-full h-full object-cover opacity-20 group-hover:opacity-10 transition-opacity" alt={list[cols - 1]?.title ? `Poster for ${list[cols - 1].title}` : "More movies preview"} />
+               <img src={list[cols - 1].poster_url || undefined} loading="lazy" decoding="async" className="w-full h-full object-cover opacity-20 group-hover:opacity-10 transition-opacity" alt={list[cols - 1]?.title ? `Poster for ${list[cols - 1].title}` : "More titles preview"} />
                <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 pointer-events-none">
                  <div className="w-8 h-8 rounded-full bg-white/10 backdrop-blur-md flex items-center justify-center border border-white/20">
                     <ChevronRight className="w-4 h-4 text-white" />
@@ -447,6 +468,7 @@ export default function ProfileView({ onViewList, isActive = true }: { onViewLis
             </div>
           )}
         </div>
+        )}
       </section>
     );
   };
@@ -525,6 +547,38 @@ export default function ProfileView({ onViewList, isActive = true }: { onViewLis
         </div>
       </section>
 
+      {/* Media Type Segmented Filter */}
+      <div className="mb-8 flex justify-center md:justify-start">
+        <div
+          role="group"
+          aria-label="Filter library by media type"
+          className="inline-flex items-center bg-white/[0.05] p-1 rounded-full border border-white/10"
+        >
+          {([
+            { value: 'all' as const, label: 'All' },
+            { value: 'movie' as const, label: 'Movies' },
+            { value: 'tv' as const, label: 'TV' },
+          ]).map((opt) => {
+            const active = mediaFilter === opt.value;
+            return (
+              <button
+                key={opt.value}
+                type="button"
+                onClick={() => setMediaFilter(opt.value)}
+                aria-pressed={active}
+                className={`px-4 py-1.5 rounded-full text-xs transition-all cursor-pointer focus-visible:outline-2 focus-visible:outline-white/70 focus-visible:outline-offset-2 ${
+                  active
+                    ? 'bg-white text-black font-semibold shadow-sm'
+                    : 'text-white/55 hover:text-white font-medium'
+                }`}
+              >
+                {opt.label}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
       <div className="flex flex-col gap-8">
         {renderMovieList('My Watchlist', 'Watchlist')}
         {renderMovieList('Watched', 'Watched')}
@@ -533,9 +587,10 @@ export default function ProfileView({ onViewList, isActive = true }: { onViewLis
 
       <AnimatePresence>
         {selectedMovie && (() => {
+          const isTv = isTvMedia(selectedMovie);
           const imdbId = selectedMovie.imdb_id || selectedMovie.imdbId;
           const imdbUrl = imdbId ? `https://www.imdb.com/title/${imdbId}/` : null;
-          const duration = movieExtra.duration || selectedMovie.duration || "120m";
+          const duration = movieExtra.duration || selectedMovie.duration || (isTv ? "" : "120m");
           const rawSynopsis = (selectedMovie.synopsis && selectedMovie.synopsis !== 'No synopsis available.') 
             ? selectedMovie.synopsis 
             : movieExtra.synopsis;
@@ -621,10 +676,15 @@ export default function ProfileView({ onViewList, isActive = true }: { onViewLis
                         )}
 
                         <div className="flex flex-wrap items-center gap-2 text-xs text-white/60 mb-2">
-                          {selectedMovie.year && <span>{selectedMovie.year}</span>}
+                          {isTv && (
+                            <span className="text-[10px] font-medium uppercase tracking-wider px-1.5 py-0.5 rounded bg-white/10 text-white/70">
+                              TV
+                            </span>
+                          )}
+                          {selectedMovie.year > 0 && <span>{selectedMovie.year}</span>}
                           {duration && (
                             <>
-                              <span>•</span>
+                              {selectedMovie.year > 0 && <span>•</span>}
                               <span>{duration}</span>
                             </>
                           )}
@@ -757,7 +817,7 @@ export default function ProfileView({ onViewList, isActive = true }: { onViewLis
                       </a>
                     ) : (
                       <a
-                        href={`https://www.themoviedb.org/movie/${selectedMovie.id}`}
+                        href={getTmdbWebUrl(selectedMovie)}
                         target="_blank"
                         rel="noopener noreferrer"
                         style={{ backgroundColor: 'rgb(3, 37, 65)' }}

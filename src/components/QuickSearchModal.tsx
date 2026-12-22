@@ -20,6 +20,7 @@ import {
   Loader2,
 } from "lucide-react";
 import { fetchWithUser } from "../lib/api";
+import { isTvMedia, getMediaType, type MediaType, type MediaFilter } from "../lib/media";
 import WatchProviders from "./WatchProviders";
 import SentimentPicker, { type MovieSentiment } from "./SentimentPicker";
 
@@ -39,6 +40,7 @@ export interface QuickSearchMovie {
   rating: number;
   imdb_id: string | null;
   trailer_key: string | null;
+  media_type?: MediaType;
   userAction: QuickSearchAction | null;
   sentiment?: MovieSentiment | null;
 }
@@ -78,6 +80,7 @@ function renderHighlightedTitle(title: string, rawQuery: string) {
 
 export default function QuickSearchModal({ isOpen, onClose }: QuickSearchModalProps) {
   const [query, setQuery] = useState("");
+  const [mediaFilter, setMediaFilter] = useState<MediaFilter>("all");
   const [results, setResults] = useState<QuickSearchMovie[]>([]);
   const [isSearching, setIsSearching] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
@@ -101,6 +104,7 @@ export default function QuickSearchModal({ isOpen, onClose }: QuickSearchModalPr
   const rowRefs = useRef<(HTMLDivElement | null)[]>([]);
   const searchAbortRef = useRef<AbortController | null>(null);
   const searchRequestIdRef = useRef(0);
+  const prevQueryRef = useRef("");
   const inFlightActionRef = useRef<Map<string, Promise<void>>>(new Map());
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const inputId = useId();
@@ -135,7 +139,9 @@ export default function QuickSearchModal({ isOpen, onClose }: QuickSearchModalPr
 
     searchAbortRef.current?.abort();
     searchAbortRef.current = null;
+    prevQueryRef.current = "";
     setQuery("");
+    setMediaFilter("all");
     setResults([]);
     setIsSearching(false);
     setSearchError(null);
@@ -163,11 +169,14 @@ export default function QuickSearchModal({ isOpen, onClose }: QuickSearchModalPr
     }
   }, [isOpen, selectedMovie]);
 
-  // Debounced search (300ms) with AbortController
+  // Debounced search (300ms when typing, instant when toggling All/Movies/TV) with AbortController
   useEffect(() => {
     if (!isOpen) return;
 
     const trimmed = query.trim();
+    const queryChanged = prevQueryRef.current !== trimmed;
+    prevQueryRef.current = trimmed;
+
     if (trimmed.length < 2) {
       searchAbortRef.current?.abort();
       searchAbortRef.current = null;
@@ -184,14 +193,18 @@ export default function QuickSearchModal({ isOpen, onClose }: QuickSearchModalPr
     setSearchError(null);
 
     const requestId = ++searchRequestIdRef.current;
+    const delayMs = queryChanged ? 300 : 0;
     const timer = setTimeout(() => {
       searchAbortRef.current?.abort();
       const controller = new AbortController();
       searchAbortRef.current = controller;
 
-      fetchWithUser(`/api/search?q=${encodeURIComponent(trimmed)}`, {
-        signal: controller.signal,
-      })
+      fetchWithUser(
+        `/api/search?q=${encodeURIComponent(trimmed)}&type=${encodeURIComponent(mediaFilter)}`,
+        {
+          signal: controller.signal,
+        }
+      )
         .then((res) => {
           if (!res.ok) {
             throw new Error(`Search failed (${res.status})`);
@@ -223,12 +236,12 @@ export default function QuickSearchModal({ isOpen, onClose }: QuickSearchModalPr
             setIsSearching(false);
           }
         });
-    }, 300);
+    }, delayMs);
 
     return () => {
       clearTimeout(timer);
     };
-  }, [query, isOpen]);
+  }, [query, mediaFilter, isOpen]);
 
   // Scroll highlighted result row smoothly into view
   useEffect(() => {
@@ -421,6 +434,7 @@ export default function QuickSearchModal({ isOpen, onClose }: QuickSearchModalPr
               rating: movie.rating,
               imdb_id: resolvedImdbId,
               trailer_key: resolvedTrailerKey,
+              media_type: getMediaType(movie),
             },
           }),
         }).then((res) => {
@@ -486,7 +500,7 @@ export default function QuickSearchModal({ isOpen, onClose }: QuickSearchModalPr
           className="fixed inset-0 z-[110] flex items-start justify-center pt-[10vh] sm:pt-[14vh] px-3 sm:px-4"
           role="dialog"
           aria-modal="true"
-          aria-label="Quick search movies"
+          aria-label="Quick search movies and TV shows"
         >
           {/* Backdrop */}
           <motion.div
@@ -517,67 +531,95 @@ export default function QuickSearchModal({ isOpen, onClose }: QuickSearchModalPr
                   transition={{ duration: 0.14 }}
                   className="flex flex-col min-h-0 max-h-[78dvh]"
                 >
-                  {/* Spotlight Search Input Bar */}
-                  <div
-                    className={`flex items-center gap-3 px-4 py-3.5 shrink-0 ${
-                      showResultsBody ? "border-b border-white/10" : ""
-                    }`}
-                  >
-                    <label htmlFor={inputId} className="sr-only">
-                      Search movies
-                    </label>
-                    {isSearching ? (
-                      <Loader2
-                        className="w-4 h-4 text-white/50 animate-spin shrink-0"
-                        aria-hidden="true"
+                  {/* Spotlight Search Input Bar + Compact Type Toggle */}
+                  <div className={`shrink-0 ${showResultsBody ? "border-b border-white/10" : ""}`}>
+                    <div className="flex items-center gap-3 px-4 py-3.5">
+                      <label htmlFor={inputId} className="sr-only">
+                        Search movies and TV shows
+                      </label>
+                      {isSearching ? (
+                        <Loader2
+                          className="w-4 h-4 text-white/50 animate-spin shrink-0"
+                          aria-hidden="true"
+                        />
+                      ) : (
+                        <Search className="w-4 h-4 text-white/40 shrink-0" aria-hidden="true" />
+                      )}
+                      <input
+                        id={inputId}
+                        ref={inputRef}
+                        type="text"
+                        value={query}
+                        onChange={(e) => setQuery(e.target.value)}
+                        placeholder="Search movies & TV shows..."
+                        autoComplete="off"
+                        spellCheck={false}
+                        role="combobox"
+                        aria-expanded={showResultsBody && results.length > 0}
+                        aria-controls={listboxId}
+                        aria-activedescendant={
+                          results[highlightedIndex]
+                            ? `${listboxId}-opt-${highlightedIndex}`
+                            : undefined
+                        }
+                        className="flex-1 min-w-0 bg-transparent text-sm text-white placeholder:text-white/35 outline-none"
                       />
-                    ) : (
-                      <Search className="w-4 h-4 text-white/40 shrink-0" aria-hidden="true" />
+                      {query.length > 0 ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setQuery("");
+                            inputRef.current?.focus();
+                          }}
+                          aria-label="Clear search"
+                          className="p-1.5 rounded-full text-white/40 hover:text-white hover:bg-white/[0.08] transition-colors cursor-pointer shrink-0 focus-visible:outline-2 focus-visible:outline-white/70"
+                        >
+                          <X className="w-3.5 h-3.5" aria-hidden="true" />
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={onClose}
+                          aria-label="Close search"
+                          className="p-1.5 rounded-full text-white/40 hover:text-white hover:bg-white/[0.08] transition-colors cursor-pointer shrink-0 focus-visible:outline-2 focus-visible:outline-white/70"
+                        >
+                          <X className="w-3.5 h-3.5" aria-hidden="true" />
+                        </button>
+                      )}
+                    </div>
+
+                    {query.length > 0 && (
+                      <div className="px-4 pb-2.5 flex items-center">
+                        <div
+                          role="group"
+                          aria-label="Filter search by media type"
+                          className="inline-flex items-center bg-white/[0.04] p-0.5 rounded-full border border-white/10"
+                        >
+                          {([
+                            { value: "all" as const, label: "All" },
+                            { value: "movie" as const, label: "Movies" },
+                            { value: "tv" as const, label: "TV" },
+                          ]).map((opt) => {
+                            const active = mediaFilter === opt.value;
+                            return (
+                              <button
+                                key={opt.value}
+                                type="button"
+                                onClick={() => setMediaFilter(opt.value)}
+                                aria-pressed={active}
+                                className={`px-2.5 py-1 rounded-full text-[11px] transition-all cursor-pointer focus-visible:outline-2 focus-visible:outline-white/70 focus-visible:outline-offset-1 ${
+                                  active
+                                    ? "bg-white text-black font-semibold"
+                                    : "text-white/55 hover:text-white font-medium"
+                                }`}
+                              >
+                                {opt.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
                     )}
-                    <input
-                      id={inputId}
-                      ref={inputRef}
-                      type="text"
-                      value={query}
-                      onChange={(e) => setQuery(e.target.value)}
-                      placeholder="Search movies..."
-                      autoComplete="off"
-                      spellCheck={false}
-                      role="combobox"
-                      aria-expanded={showResultsBody && results.length > 0}
-                      aria-controls={listboxId}
-                      aria-activedescendant={
-                        results[highlightedIndex]
-                          ? `${listboxId}-opt-${highlightedIndex}`
-                          : undefined
-                      }
-                      className="flex-1 min-w-0 bg-transparent text-sm text-white placeholder:text-white/35 outline-none"
-                    />
-                    {query.length > 0 ? (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setQuery("");
-                          inputRef.current?.focus();
-                        }}
-                        aria-label="Clear search"
-                        className="p-1.5 rounded-full text-white/40 hover:text-white hover:bg-white/[0.08] transition-colors cursor-pointer shrink-0 focus-visible:outline-2 focus-visible:outline-white/70"
-                      >
-                        <X className="w-3.5 h-3.5" aria-hidden="true" />
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={onClose}
-                        aria-label="Close search"
-                        className="sm:hidden p-1.5 rounded-full text-white/40 hover:text-white hover:bg-white/[0.08] transition-colors cursor-pointer shrink-0 focus-visible:outline-2 focus-visible:outline-white/70"
-                      >
-                        <X className="w-3.5 h-3.5" aria-hidden="true" />
-                      </button>
-                    )}
-                    <kbd className="hidden sm:inline-flex items-center px-1.5 py-0.5 text-[10px] font-mono uppercase tracking-wider text-white/35 bg-white/[0.04] border border-white/10 rounded shrink-0">
-                      ESC
-                    </kbd>
                   </div>
 
                   {/* Results Area (Collapsed in empty state) */}
@@ -645,8 +687,15 @@ export default function QuickSearchModal({ isOpen, onClose }: QuickSearchModalPr
 
                                 {/* Title + Normalized Silver Metadata */}
                                 <div className="flex-1 min-w-0">
-                                  <div className="text-sm font-medium text-white truncate">
-                                    {renderHighlightedTitle(movie.title, query)}
+                                  <div className="flex items-center gap-1.5 min-w-0">
+                                    <div className="text-sm font-medium text-white truncate">
+                                      {renderHighlightedTitle(movie.title, query)}
+                                    </div>
+                                    {isTvMedia(movie) && (
+                                      <span className="shrink-0 text-[10px] font-medium uppercase tracking-wider px-1.5 py-0.5 rounded bg-white/10 text-white/70">
+                                        TV
+                                      </span>
+                                    )}
                                   </div>
                                   <div className="flex items-center gap-1.5 text-xs text-white/45 mt-0.5 min-w-0">
                                     {movie.year > 0 && <span className="shrink-0">{movie.year}</span>}
@@ -780,6 +829,11 @@ export default function QuickSearchModal({ isOpen, onClose }: QuickSearchModalPr
                         </h2>
 
                         <div className="flex flex-wrap items-center gap-1.5 mt-2 text-xs text-white/55">
+                          {isTvMedia(selectedMovie) && (
+                            <span className="text-[10px] font-medium uppercase tracking-wider px-1.5 py-0.5 rounded bg-white/10 text-white/70">
+                              TV
+                            </span>
+                          )}
                           {selectedMovie.year > 0 && (
                             <span className="px-2.5 py-0.5 rounded-full bg-white/[0.04] border border-white/10">
                               {selectedMovie.year}
@@ -843,7 +897,7 @@ export default function QuickSearchModal({ isOpen, onClose }: QuickSearchModalPr
                     {/* Log Status Actions */}
                     <div>
                       <h3 className="text-[11px] font-medium uppercase tracking-widest text-white/40 mb-2.5">
-                        Log Film
+                        {isTvMedia(selectedMovie) ? "Log Series" : "Log Film"}
                       </h3>
                       <div className="flex flex-wrap items-center gap-2">
                         {ACTION_BUTTONS.map(({ action, label, icon: Icon }) => {

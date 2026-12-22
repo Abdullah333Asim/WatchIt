@@ -1,10 +1,22 @@
 import { db } from "../src/db/index";
 import { movies } from "../src/db/schema";
 import { sql } from "drizzle-orm";
+
 const TMDB_API_KEY = process.env.TMDB_API_KEY;
 const TMDB_BASE_URL = 'https://api.themoviedb.org/3';
 
-const GENRES: Record<number, string> = {
+export type MediaType = 'movie' | 'tv';
+export type SearchMediaFilter = 'all' | 'movie' | 'tv';
+
+export function parseMediaId(id: string): { mediaType: MediaType; tmdbId: string } {
+  const clean = String(id || '').trim();
+  if (clean.startsWith('tv-')) {
+    return { mediaType: 'tv', tmdbId: clean.slice(3) };
+  }
+  return { mediaType: 'movie', tmdbId: clean };
+}
+
+export const GENRES: Record<number, string> = {
   28: "Action",
   12: "Adventure",
   16: "Animation",
@@ -25,6 +37,73 @@ const GENRES: Record<number, string> = {
   10752: "War",
   37: "Western",
 };
+
+export const TV_GENRES: Record<number, string> = {
+  10759: "Action & Adventure",
+  16: "Animation",
+  35: "Comedy",
+  80: "Crime",
+  99: "Documentary",
+  18: "Drama",
+  10751: "Family",
+  10762: "Kids",
+  9648: "Mystery",
+  10765: "Sci-Fi & Fantasy",
+  10768: "War & Politics",
+  37: "Western",
+  10763: "News",
+  10764: "Reality",
+  10766: "Soap",
+  10767: "Talk",
+};
+
+function extractYoutubeTrailerKey(videos: any): string | null {
+  const results = videos?.results;
+  if (!Array.isArray(results)) return null;
+  const trailer =
+    results.find((v: any) => v.site === 'YouTube' && v.type === 'Trailer' && v.official) ||
+    results.find((v: any) => v.site === 'YouTube' && v.type === 'Trailer') ||
+    results.find((v: any) => v.site === 'YouTube' && (v.type === 'Teaser' || v.type === 'Clip'));
+  return trailer?.key ? String(trailer.key) : null;
+}
+
+function formatTvDuration(detailData: any): string {
+  const seasons = Number(detailData?.number_of_seasons);
+  if (Number.isInteger(seasons) && seasons > 0) {
+    return seasons === 1 ? '1 Season' : `${seasons} Seasons`;
+  }
+  const epRun = Array.isArray(detailData?.episode_run_time)
+    ? Number(detailData.episode_run_time[0])
+    : NaN;
+  if (Number.isFinite(epRun) && epRun > 0) {
+    return `${Math.round(epRun)}m/ep`;
+  }
+  const lastEpRun = Number(detailData?.last_episode_to_air?.runtime);
+  if (Number.isFinite(lastEpRun) && lastEpRun > 0) {
+    return `${Math.round(lastEpRun)}m/ep`;
+  }
+  return '';
+}
+
+function parseYear(dateStr: unknown, fallback = 0): number {
+  if (typeof dateStr !== 'string' || !dateStr.trim()) return fallback;
+  const parsed = parseInt(dateStr.split('-')[0], 10);
+  return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+export async function fetchTvDetails(tmdbId: string): Promise<any | null> {
+  if (!TMDB_API_KEY || !tmdbId) return null;
+  try {
+    const res = await fetch(
+      `${TMDB_BASE_URL}/tv/${encodeURIComponent(tmdbId)}?api_key=${TMDB_API_KEY}&language=en-US&append_to_response=videos,external_ids,credits`
+    );
+    if (!res.ok) return null;
+    return await res.json();
+  } catch (e) {
+    console.error("Failed to fetch TV details from TMDB", e);
+    return null;
+  }
+}
 
 export async function loadPopularMovies(page: number = 1) {
   if (!TMDB_API_KEY) {
@@ -48,7 +127,7 @@ export async function loadPopularMovies(page: number = 1) {
            const existing = (await db.execute(sql`SELECT id, imdb_id, trailer_key FROM movies WHERE id = ${m.id.toString()}`)).rows?.[0] as any;
            if (existing && existing.imdb_id && existing.trailer_key) return;
 
-           const year = m.release_date ? parseInt(m.release_date.split('-')[0]) : 0;
+           const year = parseYear(m.release_date, 0);
            const genres = (m.genre_ids || []).map((id: number) => GENRES[id]).filter(Boolean).join(', ');
            
            let duration = '120m';
@@ -78,13 +157,15 @@ export async function loadPopularMovies(page: number = 1) {
                synopsis: m.overview || 'No synopsis available.',
                posterUrl: `https://image.tmdb.org/t/p/w500${m.poster_path}`,
                rating: m.vote_average ? parseFloat(m.vote_average.toFixed(1)) : 0,
-               imdbId: imdbId
+               imdbId: imdbId,
+               mediaType: 'movie',
              }).onConflictDoUpdate({
                target: movies.id,
                set: {
                  imdbId: imdbId || sql`movies.imdb_id`,
                  duration: duration,
-                 rating: m.vote_average ? parseFloat(m.vote_average.toFixed(1)) : 0
+                 rating: m.vote_average ? parseFloat(m.vote_average.toFixed(1)) : 0,
+                 mediaType: 'movie',
                }
              });
            } catch (e) {
@@ -99,6 +180,93 @@ export async function loadPopularMovies(page: number = 1) {
   return false;
 }
 
+export async function loadPopularTvShows(page: number = 1) {
+  if (!TMDB_API_KEY) {
+    console.warn("TMDB_API_KEY not set, falling back to local DB only.");
+    return false;
+  }
+  try {
+    const res = await fetch(`${TMDB_BASE_URL}/tv/popular?api_key=${TMDB_API_KEY}&language=en-US&page=${page}`);
+    if (!res.ok) {
+      console.error("TMDB TV popular error", await res.text());
+      return false;
+    }
+    const data = await res.json();
+
+    if (data.results && Array.isArray(data.results)) {
+      await Promise.all(
+        data.results.map(async (show: any) => {
+          if (!show?.id || !show.poster_path) return;
+          const title = String(show.name || show.original_name || '').trim();
+          if (!title) return;
+
+          const idStr = `tv-${show.id}`;
+          const existing = (
+            await db.execute(sql`SELECT id, imdb_id, trailer_key FROM movies WHERE id = ${idStr}`)
+          ).rows?.[0] as any;
+          if (existing && existing.imdb_id && existing.trailer_key) return;
+
+          const year = parseYear(show.first_air_date, 0);
+          const genres = (show.genre_ids || [])
+            .map((id: number) => TV_GENRES[id])
+            .filter(Boolean)
+            .join(', ');
+          const posterUrl = `https://image.tmdb.org/t/p/w500${show.poster_path}`;
+          const rating = show.vote_average ? parseFloat(Number(show.vote_average).toFixed(1)) : 0;
+
+          let duration = '';
+          let imdbId: string | null = existing?.imdb_id || null;
+          let trailerKey: string | null = existing?.trailer_key || null;
+
+          const detailData = await fetchTvDetails(String(show.id));
+          if (detailData) {
+            duration = formatTvDuration(detailData);
+            if (detailData.external_ids?.imdb_id) {
+              imdbId = String(detailData.external_ids.imdb_id);
+            }
+            const foundTrailer = extractYoutubeTrailerKey(detailData.videos);
+            if (foundTrailer) {
+              trailerKey = foundTrailer;
+            }
+          }
+
+          try {
+            await db
+              .insert(movies)
+              .values({
+                id: idStr,
+                title,
+                year,
+                genre: genres || 'Unknown',
+                duration,
+                synopsis: show.overview || 'No synopsis available.',
+                posterUrl,
+                rating,
+                imdbId,
+                trailerKey,
+                mediaType: 'tv',
+              })
+              .onConflictDoUpdate({
+                target: movies.id,
+                set: {
+                  title,
+                  imdbId: imdbId || sql`movies.imdb_id`,
+                  trailerKey: trailerKey || sql`movies.trailer_key`,
+                  duration: duration || sql`movies.duration`,
+                  rating,
+                  mediaType: 'tv',
+                },
+              });
+          } catch (_) {}
+        })
+      );
+      return true;
+    }
+  } catch (e) {
+    console.error("Failed to load TMDB TV shows", e);
+  }
+  return false;
+}
 
 export async function searchMovieAndSave(title: string, yearStr?: string) {
   if (!TMDB_API_KEY) return null;
@@ -122,7 +290,7 @@ export async function searchMovieAndSave(title: string, yearStr?: string) {
     if (data.results && data.results.length > 0) {
       // Prioritize TMDB result that has a poster_path available
       const m = data.results.find((item: any) => item.poster_path) || data.results[0];
-      const year = m.release_date ? parseInt(m.release_date.split('-')[0]) : (cleanYear ? parseInt(cleanYear) : 0);
+      const year = parseYear(m.release_date, cleanYear ? parseInt(cleanYear, 10) : 0);
       const genres = (m.genre_ids || []).map((id: number) => GENRES[id]).filter(Boolean).join(', ');
       
       let duration = '120m';
@@ -138,14 +306,7 @@ export async function searchMovieAndSave(title: string, yearStr?: string) {
           if (detailData.imdb_id) {
             imdbId = detailData.imdb_id;
           }
-          if (detailData.videos && Array.isArray(detailData.videos.results)) {
-            const trailer = detailData.videos.results.find((v: any) => v.site === 'YouTube' && v.type === 'Trailer' && v.official)
-              || detailData.videos.results.find((v: any) => v.site === 'YouTube' && v.type === 'Trailer')
-              || detailData.videos.results.find((v: any) => v.site === 'YouTube' && (v.type === 'Teaser' || v.type === 'Clip'));
-            if (trailer && trailer.key) {
-              trailerKey = trailer.key;
-            }
-          }
+          trailerKey = extractYoutubeTrailerKey(detailData.videos);
         }
       } catch(e) {}
       
@@ -162,7 +323,8 @@ export async function searchMovieAndSave(title: string, yearStr?: string) {
           posterUrl: poster_url,
           rating: m.vote_average ? parseFloat(m.vote_average.toFixed(1)) : 0,
           imdbId: imdbId,
-          trailerKey: trailerKey
+          trailerKey: trailerKey,
+          mediaType: 'movie',
         }).onConflictDoUpdate({
           target: movies.id,
           set: {
@@ -171,7 +333,8 @@ export async function searchMovieAndSave(title: string, yearStr?: string) {
             year,
             rating: m.vote_average ? parseFloat(m.vote_average.toFixed(1)) : 0,
             imdbId: imdbId || sql`movies.imdb_id`,
-            trailerKey: trailerKey || sql`movies.trailer_key`
+            trailerKey: trailerKey || sql`movies.trailer_key`,
+            mediaType: 'movie',
           }
         });
       } catch (e) {}
@@ -183,7 +346,8 @@ export async function searchMovieAndSave(title: string, yearStr?: string) {
         poster_url,
         rating: m.vote_average ? parseFloat(m.vote_average.toFixed(1)) : 0,
         imdb_id: imdbId,
-        trailer_key: trailerKey
+        trailer_key: trailerKey,
+        media_type: 'movie' as MediaType,
       };
     }
   } catch (e) {
@@ -194,27 +358,30 @@ export async function searchMovieAndSave(title: string, yearStr?: string) {
 
 export async function fetchMovieTrailer(id: string): Promise<string | null> {
   if (!TMDB_API_KEY) return null;
+  const { mediaType, tmdbId } = parseMediaId(id);
+  if (!tmdbId) return null;
   try {
-    const res = await fetch(`${TMDB_BASE_URL}/movie/${encodeURIComponent(id)}/videos?api_key=${TMDB_API_KEY}&language=en-US`);
+    const res = await fetch(
+      `${TMDB_BASE_URL}/${mediaType}/${encodeURIComponent(tmdbId)}/videos?api_key=${TMDB_API_KEY}&language=en-US`
+    );
     if (!res.ok) return null;
     const data = await res.json();
-    if (data.results && Array.isArray(data.results)) {
-      const trailer = data.results.find((v: any) => v.site === 'YouTube' && v.type === 'Trailer' && v.official)
-        || data.results.find((v: any) => v.site === 'YouTube' && v.type === 'Trailer')
-        || data.results.find((v: any) => v.site === 'YouTube' && (v.type === 'Teaser' || v.type === 'Clip'));
-      if (trailer && trailer.key) {
-        return trailer.key;
-      }
-    }
+    return extractYoutubeTrailerKey(data);
   } catch (e) {
     console.error("Failed to fetch trailer from TMDB", e);
   }
   return null;
 }
 
-const creditsCache = new Map<string, { cast: string[]; duration?: string; synopsis?: string; imdb_id?: string | null }>();
+const creditsCache = new Map<
+  string,
+  { cast: string[]; duration?: string; synopsis?: string; imdb_id?: string | null; media_type: MediaType }
+>();
 
-export async function fetchMovieCredits(id: string): Promise<{ cast: string[]; duration?: string; synopsis?: string; imdb_id?: string | null }> {
+export async function fetchMovieCredits(
+  id: string
+): Promise<{ cast: string[]; duration?: string; synopsis?: string; imdb_id?: string | null; media_type: MediaType }> {
+  const { mediaType, tmdbId } = parseMediaId(id);
   if (creditsCache.has(id)) {
     return creditsCache.get(id)!;
   }
@@ -231,13 +398,17 @@ export async function fetchMovieCredits(id: string): Promise<{ cast: string[]; d
     }
   } catch (_) {}
 
-  if (!TMDB_API_KEY) {
-    return { cast: [], duration: dbDuration, synopsis: dbSynopsis, imdb_id: dbImdbId };
+  if (!TMDB_API_KEY || !tmdbId) {
+    return { cast: [], duration: dbDuration, synopsis: dbSynopsis, imdb_id: dbImdbId, media_type: mediaType };
   }
+
   try {
-    const res = await fetch(`${TMDB_BASE_URL}/movie/${encodeURIComponent(id)}?api_key=${TMDB_API_KEY}&language=en-US&append_to_response=credits`);
+    const append = mediaType === 'tv' ? 'videos,external_ids,credits' : 'credits';
+    const res = await fetch(
+      `${TMDB_BASE_URL}/${mediaType}/${encodeURIComponent(tmdbId)}?api_key=${TMDB_API_KEY}&language=en-US&append_to_response=${append}`
+    );
     if (!res.ok) {
-      return { cast: [], duration: dbDuration, synopsis: dbSynopsis, imdb_id: dbImdbId };
+      return { cast: [], duration: dbDuration, synopsis: dbSynopsis, imdb_id: dbImdbId, media_type: mediaType };
     }
     const data = await res.json();
     const cast = (data.credits?.cast || [])
@@ -245,21 +416,31 @@ export async function fetchMovieCredits(id: string): Promise<{ cast: string[]; d
       .map((c: any) => c.name)
       .filter(Boolean);
 
-    const duration = data.runtime ? `${data.runtime}m` : dbDuration;
+    const duration =
+      mediaType === 'tv'
+        ? formatTvDuration(data) || dbDuration
+        : data.runtime
+        ? `${data.runtime}m`
+        : dbDuration;
     const synopsis = data.overview || dbSynopsis;
-    const imdb_id = data.imdb_id || dbImdbId || null;
+    const imdb_id =
+      mediaType === 'tv'
+        ? data.external_ids?.imdb_id || dbImdbId || null
+        : data.imdb_id || dbImdbId || null;
+    const trailerKey = mediaType === 'tv' ? extractYoutubeTrailerKey(data.videos) : null;
 
-    const result = { cast, duration, synopsis, imdb_id };
+    const result = { cast, duration, synopsis, imdb_id, media_type: mediaType };
     creditsCache.set(id, result);
 
-    if (duration || synopsis || imdb_id) {
+    if (duration || synopsis || imdb_id || trailerKey) {
       try {
         await db.execute(sql`
           UPDATE movies 
           SET 
             duration = COALESCE(NULLIF(duration, ''), ${duration || null}),
             synopsis = CASE WHEN synopsis = 'No synopsis available.' OR synopsis IS NULL THEN ${synopsis || 'No synopsis available.'} ELSE synopsis END,
-            imdb_id = COALESCE(NULLIF(imdb_id, ''), ${imdb_id})
+            imdb_id = COALESCE(NULLIF(imdb_id, ''), ${imdb_id}),
+            trailer_key = COALESCE(NULLIF(trailer_key, ''), ${trailerKey})
           WHERE id = ${id}
         `);
       } catch (_) {}
@@ -268,7 +449,7 @@ export async function fetchMovieCredits(id: string): Promise<{ cast: string[]; d
     return result;
   } catch (e) {
     console.error("Failed to fetch credits from TMDB", e);
-    return { cast: [], duration: dbDuration, synopsis: dbSynopsis, imdb_id: dbImdbId };
+    return { cast: [], duration: dbDuration, synopsis: dbSynopsis, imdb_id: dbImdbId, media_type: mediaType };
   }
 }
 
@@ -319,7 +500,8 @@ export async function fetchMovieWatchProviders(id: string, requestedRegion: stri
     buy: [],
   };
 
-  if (!TMDB_API_KEY) return empty;
+  const { mediaType, tmdbId } = parseMediaId(id);
+  if (!TMDB_API_KEY || !tmdbId) return empty;
 
   try {
     const now = Date.now();
@@ -329,7 +511,7 @@ export async function fetchMovieWatchProviders(id: string, requestedRegion: stri
       results = cached.results;
     } else {
       const res = await fetch(
-        `${TMDB_BASE_URL}/movie/${encodeURIComponent(id)}/watch/providers?api_key=${TMDB_API_KEY}`
+        `${TMDB_BASE_URL}/${mediaType}/${encodeURIComponent(tmdbId)}/watch/providers?api_key=${TMDB_API_KEY}`
       );
       if (!res.ok) return empty;
       const data = await res.json();
@@ -401,6 +583,42 @@ export interface MovieDiscoverFilters {
   minRating?: number;
 }
 
+function applyDecadeParams(
+  params: URLSearchParams,
+  decade: DiscoverDecade | undefined,
+  dateField: 'primary_release_date' | 'first_air_date'
+) {
+  switch (decade) {
+    case '2020s':
+      params.set(`${dateField}.gte`, '2020-01-01');
+      params.set(`${dateField}.lte`, '2029-12-31');
+      break;
+    case '2010s':
+      params.set(`${dateField}.gte`, '2010-01-01');
+      params.set(`${dateField}.lte`, '2019-12-31');
+      break;
+    case '2000s':
+      params.set(`${dateField}.gte`, '2000-01-01');
+      params.set(`${dateField}.lte`, '2009-12-31');
+      break;
+    case '1990s':
+      params.set(`${dateField}.gte`, '1990-01-01');
+      params.set(`${dateField}.lte`, '1999-12-31');
+      break;
+    case '1980s':
+      params.set(`${dateField}.gte`, '1980-01-01');
+      params.set(`${dateField}.lte`, '1989-12-31');
+      break;
+    case '1970s':
+      params.set(`${dateField}.gte`, '1970-01-01');
+      params.set(`${dateField}.lte`, '1979-12-31');
+      break;
+    case 'classic':
+      params.set(`${dateField}.lte`, '1969-12-31');
+      break;
+  }
+}
+
 export async function discoverFilteredMovies(
   page: number,
   filters: MovieDiscoverFilters,
@@ -427,35 +645,7 @@ export async function discoverFilteredMovies(
   }
 
   // Decade mapping
-  switch (filters.decade) {
-    case '2020s':
-      params.set('primary_release_date.gte', '2020-01-01');
-      params.set('primary_release_date.lte', '2029-12-31');
-      break;
-    case '2010s':
-      params.set('primary_release_date.gte', '2010-01-01');
-      params.set('primary_release_date.lte', '2019-12-31');
-      break;
-    case '2000s':
-      params.set('primary_release_date.gte', '2000-01-01');
-      params.set('primary_release_date.lte', '2009-12-31');
-      break;
-    case '1990s':
-      params.set('primary_release_date.gte', '1990-01-01');
-      params.set('primary_release_date.lte', '1999-12-31');
-      break;
-    case '1980s':
-      params.set('primary_release_date.gte', '1980-01-01');
-      params.set('primary_release_date.lte', '1989-12-31');
-      break;
-    case '1970s':
-      params.set('primary_release_date.gte', '1970-01-01');
-      params.set('primary_release_date.lte', '1979-12-31');
-      break;
-    case 'classic':
-      params.set('primary_release_date.lte', '1969-12-31');
-      break;
-  }
+  applyDecadeParams(params, filters.decade, 'primary_release_date');
 
   // Runtime mapping: support both upper bound (maxRuntime) and lower bound (minRuntime, e.g. 2.5h+)
   if (typeof filters.minRuntime === 'number' && filters.minRuntime >= 40) {
@@ -522,7 +712,7 @@ export async function discoverFilteredMovies(
   const enriched = await Promise.all(
     unseenRaw.slice(0, 12).map(async (m: any) => {
       const idStr = m.id.toString();
-      const year = m.release_date ? parseInt(m.release_date.split('-')[0], 10) || 0 : 0;
+      const year = parseYear(m.release_date, 0);
       const genresStr = (m.genre_ids || []).map((gid: number) => GENRES[gid]).filter(Boolean).join(', ') || 'Unknown';
       const posterUrl = `https://image.tmdb.org/t/p/w500${m.poster_path}`;
       const rating = m.vote_average ? parseFloat(Number(m.vote_average).toFixed(1)) : 0;
@@ -559,12 +749,14 @@ export async function discoverFilteredMovies(
           posterUrl,
           rating,
           imdbId,
+          mediaType: 'movie',
         }).onConflictDoUpdate({
           target: movies.id,
           set: {
             imdbId: imdbId || sql`movies.imdb_id`,
             duration,
             rating,
+            mediaType: 'movie',
           },
         });
       } catch (_) {}
@@ -577,9 +769,171 @@ export async function discoverFilteredMovies(
         duration,
         synopsis,
         poster_url: posterUrl,
+        poster: posterUrl,
         rating,
         imdb_id: imdbId,
         trailer_key: trailerKey,
+        media_type: 'movie' as MediaType,
+      };
+    })
+  );
+
+  return enriched;
+}
+
+export async function discoverFilteredTvShows(
+  page: number,
+  filters: MovieDiscoverFilters,
+  excludedIds: Set<string>
+): Promise<any[]> {
+  if (!TMDB_API_KEY) {
+    console.warn("TMDB_API_KEY not set, cannot run filtered TV discover.");
+    return [];
+  }
+
+  const params = new URLSearchParams({
+    api_key: TMDB_API_KEY,
+    language: 'en-US',
+    include_adult: 'false',
+    sort_by: 'popularity.desc',
+    'vote_count.gte': '100',
+  });
+
+  // Genre mapping (pipe OR-logic across selected TV genres)
+  const explicitGenres = (filters.genres || []).filter((id) => Number.isInteger(id) && id > 0);
+  if (explicitGenres.length > 0) {
+    params.set('with_genres', explicitGenres.join('|'));
+  }
+
+  // Era / Decade mapping -> first_air_date
+  applyDecadeParams(params, filters.decade, 'first_air_date');
+
+  // Minimum rating mapping (movie-only runtime params intentionally ignored for TV)
+  if (
+    typeof filters.minRating === 'number' &&
+    Number.isFinite(filters.minRating) &&
+    filters.minRating > 0 &&
+    filters.minRating <= 10
+  ) {
+    params.set('vote_average.gte', String(filters.minRating));
+  }
+
+  const unseenRaw: any[] = [];
+  const seenInBatch = new Set<string>();
+  const startPage = Math.max(1, page);
+  const MAX_PAGES_TO_SCAN = 3;
+
+  try {
+    for (let offset = 0; offset < MAX_PAGES_TO_SCAN; offset++) {
+      const currentPage = startPage + offset;
+      params.set('page', String(currentPage));
+
+      const res = await fetch(`${TMDB_BASE_URL}/discover/tv?${params.toString()}`);
+      if (!res.ok) {
+        console.error("TMDB discover TV error", res.status, await res.text());
+        break;
+      }
+
+      const data = await res.json();
+      const results = Array.isArray(data?.results) ? data.results : [];
+      const totalPages = typeof data?.total_pages === 'number' ? data.total_pages : currentPage;
+
+      for (const show of results) {
+        if (!show || !show.id || !show.poster_path) continue;
+        const title = String(show.name || show.original_name || '').trim();
+        if (!title) continue;
+        const idStr = `tv-${show.id}`;
+        if (excludedIds.has(idStr) || seenInBatch.has(idStr)) continue;
+        seenInBatch.add(idStr);
+        unseenRaw.push(show);
+        if (unseenRaw.length >= 12) break;
+      }
+
+      if (unseenRaw.length >= 5 || currentPage >= totalPages || results.length === 0) {
+        break;
+      }
+    }
+  } catch (e) {
+    console.error("Failed to discover filtered TMDB TV shows", e);
+  }
+
+  if (unseenRaw.length === 0) return [];
+
+  const enriched = await Promise.all(
+    unseenRaw.slice(0, 12).map(async (show: any) => {
+      const idStr = `tv-${show.id}`;
+      const title = String(show.name || show.original_name || '').trim();
+      const year = parseYear(show.first_air_date, 0);
+      const genresStr =
+        (show.genre_ids || []).map((gid: number) => TV_GENRES[gid]).filter(Boolean).join(', ') || 'Unknown';
+      const posterUrl = `https://image.tmdb.org/t/p/w500${show.poster_path}`;
+      const rating = show.vote_average ? parseFloat(Number(show.vote_average).toFixed(1)) : 0;
+      const synopsis = show.overview || 'No synopsis available.';
+
+      let existing: any = null;
+      try {
+        existing = (
+          await db.execute(sql`SELECT id, duration, imdb_id, trailer_key FROM movies WHERE id = ${idStr}`)
+        ).rows?.[0] as any;
+      } catch (_) {}
+
+      let duration: string = existing?.duration || '';
+      let imdbId: string | null = existing?.imdb_id || null;
+      let trailerKey: string | null = existing?.trailer_key || null;
+
+      if (!existing || !existing.imdb_id) {
+        const detailData = await fetchTvDetails(String(show.id));
+        if (detailData) {
+          const formatted = formatTvDuration(detailData);
+          if (formatted) duration = formatted;
+          if (detailData.external_ids?.imdb_id) imdbId = String(detailData.external_ids.imdb_id);
+          const foundTrailer = extractYoutubeTrailerKey(detailData.videos);
+          if (foundTrailer) trailerKey = foundTrailer;
+        }
+      }
+
+      try {
+        await db
+          .insert(movies)
+          .values({
+            id: idStr,
+            title,
+            year,
+            genre: genresStr,
+            duration,
+            synopsis,
+            posterUrl,
+            rating,
+            imdbId,
+            trailerKey,
+            mediaType: 'tv',
+          })
+          .onConflictDoUpdate({
+            target: movies.id,
+            set: {
+              title,
+              imdbId: imdbId || sql`movies.imdb_id`,
+              trailerKey: trailerKey || sql`movies.trailer_key`,
+              duration: duration || sql`movies.duration`,
+              rating,
+              mediaType: 'tv',
+            },
+          });
+      } catch (_) {}
+
+      return {
+        id: idStr,
+        title,
+        year,
+        genre: genresStr,
+        duration,
+        synopsis,
+        poster_url: posterUrl,
+        poster: posterUrl,
+        rating,
+        imdb_id: imdbId,
+        trailer_key: trailerKey,
+        media_type: 'tv' as MediaType,
       };
     })
   );
@@ -601,9 +955,54 @@ export interface SearchTMDBMovie {
   rating: number;
   imdb_id: string | null;
   trailer_key: string | null;
+  media_type: MediaType;
 }
 
-export async function searchTMDBMovies(query: string): Promise<SearchTMDBMovie[]> {
+function normalizeSearchEntry(item: any, explicitType?: MediaType): SearchTMDBMovie | null {
+  if (!item || !item.id) return null;
+  const mediaType: MediaType | null =
+    explicitType ??
+    (item.media_type === 'movie' || item.media_type === 'tv' ? item.media_type : null);
+  if (!mediaType) return null;
+
+  const rawTitle = mediaType === 'tv' ? item.name || item.original_name : item.title || item.original_title;
+  const title = typeof rawTitle === 'string' ? rawTitle.trim() : '';
+  if (!title) return null;
+
+  const year = parseYear(mediaType === 'tv' ? item.first_air_date : item.release_date, 0);
+  const genreMap = mediaType === 'tv' ? TV_GENRES : GENRES;
+  const genresList: string[] = (item.genre_ids || [])
+    .map((gid: number) => genreMap[gid])
+    .filter(Boolean);
+  const posterUrl = item.poster_path ? `https://image.tmdb.org/t/p/w500${item.poster_path}` : null;
+  const overview =
+    typeof item.overview === 'string' && item.overview.trim().length > 0
+      ? item.overview.trim()
+      : 'No synopsis available.';
+  const rating = item.vote_average ? parseFloat(Number(item.vote_average).toFixed(1)) : 0;
+
+  return {
+    id: mediaType === 'tv' ? `tv-${item.id}` : String(item.id),
+    title,
+    year,
+    genre: genresList.join(', ') || 'Unknown',
+    genres: genresList,
+    duration: '',
+    synopsis: overview,
+    overview,
+    poster_url: posterUrl,
+    poster: posterUrl,
+    rating,
+    imdb_id: null,
+    trailer_key: null,
+    media_type: mediaType,
+  };
+}
+
+export async function searchTMDBMovies(
+  query: string,
+  type: SearchMediaFilter = 'all'
+): Promise<SearchTMDBMovie[]> {
   const cleanQuery = query.trim();
   if (!TMDB_API_KEY || cleanQuery.length < 2) {
     return [];
@@ -618,7 +1017,14 @@ export async function searchTMDBMovies(query: string): Promise<SearchTMDBMovie[]
       page: '1',
     });
 
-    const res = await fetch(`${TMDB_BASE_URL}/search/movie?${params.toString()}`);
+    const endpoint =
+      type === 'movie'
+        ? `${TMDB_BASE_URL}/search/movie`
+        : type === 'tv'
+        ? `${TMDB_BASE_URL}/search/tv`
+        : `${TMDB_BASE_URL}/search/multi`;
+
+    const res = await fetch(`${endpoint}?${params.toString()}`);
     if (!res.ok) {
       console.error("TMDB search error", res.status, await res.text());
       return [];
@@ -626,42 +1032,21 @@ export async function searchTMDBMovies(query: string): Promise<SearchTMDBMovie[]
 
     const data = await res.json();
     const rawResults = Array.isArray(data?.results) ? data.results : [];
-    const validEntries = rawResults.filter(
-      (m: any) => m && m.id && typeof m.title === 'string' && m.title.trim().length > 0
-    );
-    const withPoster = validEntries.filter((m: any) => Boolean(m.poster_path));
-    const selected = (withPoster.length > 0 ? withPoster : validEntries).slice(0, 10);
+    const explicitType: MediaType | undefined = type === 'all' ? undefined : type;
 
-    return selected.map((m: any) => {
-      const year = m.release_date ? parseInt(String(m.release_date).split('-')[0], 10) || 0 : 0;
-      const genresList: string[] = (m.genre_ids || [])
-        .map((gid: number) => GENRES[gid])
-        .filter(Boolean);
-      const posterUrl = m.poster_path ? `https://image.tmdb.org/t/p/w500${m.poster_path}` : null;
-      const overview =
-        typeof m.overview === 'string' && m.overview.trim().length > 0
-          ? m.overview.trim()
-          : 'No synopsis available.';
-      const rating = m.vote_average ? parseFloat(Number(m.vote_average).toFixed(1)) : 0;
+    const normalized: SearchTMDBMovie[] = [];
+    const seenIds = new Set<string>();
+    for (const item of rawResults) {
+      const entry = normalizeSearchEntry(item, explicitType);
+      if (!entry || seenIds.has(entry.id)) continue;
+      seenIds.add(entry.id);
+      normalized.push(entry);
+    }
 
-      return {
-        id: String(m.id),
-        title: m.title.trim(),
-        year,
-        genre: genresList.join(', ') || 'Unknown',
-        genres: genresList,
-        duration: '',
-        synopsis: overview,
-        overview,
-        poster_url: posterUrl,
-        poster: posterUrl,
-        rating,
-        imdb_id: null,
-        trailer_key: null,
-      };
-    });
+    const withPoster = normalized.filter((m) => Boolean(m.poster_url));
+    return (withPoster.length > 0 ? withPoster : normalized).slice(0, 10);
   } catch (e) {
-    console.error("Failed to search TMDB movies", e);
+    console.error("Failed to search TMDB media", e);
     return [];
   }
 }
@@ -679,6 +1064,7 @@ export interface MovieUpsertFallback {
   rating?: number;
   imdb_id?: string | null;
   trailer_key?: string | null;
+  media_type?: MediaType;
 }
 
 export async function ensureMovieInDb(
@@ -687,6 +1073,8 @@ export async function ensureMovieInDb(
 ): Promise<boolean> {
   const idStr = String(movieId).trim();
   if (!idStr) return false;
+
+  const { mediaType, tmdbId } = parseMediaId(idStr);
 
   try {
     const existing = (await db.execute(sql`SELECT id FROM movies WHERE id = ${idStr}`)).rows?.[0];
@@ -713,22 +1101,28 @@ export async function ensureMovieInDb(
   let imdbId: string | null = fallback?.imdb_id ?? null;
   let trailerKey: string | null = fallback?.trailer_key ?? null;
 
-  if (TMDB_API_KEY) {
+  if (TMDB_API_KEY && tmdbId) {
     try {
+      const append = mediaType === 'tv' ? 'videos,external_ids,credits' : 'videos';
       const detailRes = await fetch(
-        `${TMDB_BASE_URL}/movie/${encodeURIComponent(idStr)}?api_key=${TMDB_API_KEY}&language=en-US&append_to_response=videos`
+        `${TMDB_BASE_URL}/${mediaType}/${encodeURIComponent(tmdbId)}?api_key=${TMDB_API_KEY}&language=en-US&append_to_response=${append}`
       );
       if (detailRes.ok) {
         const d = await detailRes.json();
-        if (d?.title) title = String(d.title).trim();
-        if (d?.release_date) {
-          const parsedYear = parseInt(String(d.release_date).split('-')[0], 10);
-          if (Number.isFinite(parsedYear)) year = parsedYear;
-        }
+        const resolvedTitle = mediaType === 'tv' ? d?.name || d?.original_name : d?.title || d?.original_title;
+        if (resolvedTitle) title = String(resolvedTitle).trim();
+
+        const rawDate = mediaType === 'tv' ? d?.first_air_date : d?.release_date;
+        const parsedYear = parseYear(rawDate, 0);
+        if (parsedYear > 0) year = parsedYear;
+
         if (Array.isArray(d?.genres) && d.genres.length > 0) {
           genre = d.genres.map((g: any) => g?.name).filter(Boolean).join(', ');
         }
-        if (typeof d?.runtime === 'number' && d.runtime > 0) {
+        if (mediaType === 'tv') {
+          const tvDur = formatTvDuration(d);
+          if (tvDur) duration = tvDur;
+        } else if (typeof d?.runtime === 'number' && d.runtime > 0) {
           duration = `${d.runtime}m`;
         }
         if (typeof d?.overview === 'string' && d.overview.trim()) {
@@ -740,21 +1134,17 @@ export async function ensureMovieInDb(
         if (typeof d?.vote_average === 'number') {
           rating = parseFloat(d.vote_average.toFixed(1));
         }
-        if (d?.imdb_id) {
-          imdbId = String(d.imdb_id);
+        const resolvedImdb = mediaType === 'tv' ? d?.external_ids?.imdb_id : d?.imdb_id;
+        if (resolvedImdb) {
+          imdbId = String(resolvedImdb);
         }
-        if (Array.isArray(d?.videos?.results)) {
-          const trailer =
-            d.videos.results.find((v: any) => v.site === 'YouTube' && v.type === 'Trailer' && v.official) ||
-            d.videos.results.find((v: any) => v.site === 'YouTube' && v.type === 'Trailer') ||
-            d.videos.results.find((v: any) => v.site === 'YouTube' && (v.type === 'Teaser' || v.type === 'Clip'));
-          if (trailer?.key) {
-            trailerKey = String(trailer.key);
-          }
+        const foundTrailer = extractYoutubeTrailerKey(d?.videos);
+        if (foundTrailer) {
+          trailerKey = foundTrailer;
         }
       }
     } catch (e) {
-      console.error("Failed to fetch movie details from TMDB for upsert:", e);
+      console.error("Failed to fetch media details from TMDB for upsert:", e);
     }
   }
 
@@ -770,12 +1160,13 @@ export async function ensureMovieInDb(
         title,
         year,
         genre: genre || 'Unknown',
-        duration: duration || '120m',
+        duration: duration || (mediaType === 'tv' ? '' : '120m'),
         synopsis: synopsis || 'No synopsis available.',
         posterUrl,
         rating,
         imdbId,
         trailerKey,
+        mediaType,
       })
       .onConflictDoUpdate({
         target: movies.id,
@@ -789,11 +1180,12 @@ export async function ensureMovieInDb(
           rating: rating || sql`movies.rating`,
           imdbId: imdbId || sql`movies.imdb_id`,
           trailerKey: trailerKey || sql`movies.trailer_key`,
+          mediaType,
         },
       });
     return true;
   } catch (e) {
-    console.error("Failed to upsert movie into DB:", e);
+    console.error("Failed to upsert media into DB:", e);
     return false;
   }
 }
@@ -801,6 +1193,7 @@ export async function ensureMovieInDb(
 export interface ChatMovieRef {
   title: string;
   year?: number;
+  type?: MediaType;
 }
 
 export async function enrichChatMovies(refs: ChatMovieRef[]): Promise<SearchTMDBMovie[]> {
@@ -808,97 +1201,89 @@ export async function enrichChatMovies(refs: ChatMovieRef[]): Promise<SearchTMDB
     return [];
   }
 
-  // Deduplicate input titles and cap to 6 movies per reply
-  const uniqueRefs: ChatMovieRef[] = [];
-  const seenTitles = new Set<string>();
+  // Deduplicate input titles and cap to 6 items per reply
+  const uniqueRefs: { title: string; year?: number; type: MediaType }[] = [];
+  const seenKeys = new Set<string>();
   for (const ref of refs) {
     const cleanTitle = (ref?.title || "")
       .replace(/\s*[\(\[\{]\d{4}[\)\]\}]\s*$/, "")
       .trim();
     if (!cleanTitle) continue;
-    const key = cleanTitle.toLowerCase();
-    if (seenTitles.has(key)) continue;
-    seenTitles.add(key);
+    const refType: MediaType = ref?.type === "tv" ? "tv" : "movie";
+    const key = `${refType}:${cleanTitle.toLowerCase()}`;
+    if (seenKeys.has(key)) continue;
+    seenKeys.add(key);
     const parsedYear =
       typeof ref.year === "number" && Number.isInteger(ref.year) && ref.year >= 1888 && ref.year <= 2100
         ? ref.year
         : undefined;
-    uniqueRefs.push({ title: cleanTitle, year: parsedYear });
+    uniqueRefs.push({ title: cleanTitle, year: parsedYear, type: refType });
     if (uniqueRefs.length >= 6) break;
   }
 
   if (uniqueRefs.length === 0) return [];
 
+  const searchSingleType = async (
+    ref: { title: string; year?: number },
+    targetType: MediaType
+  ): Promise<SearchTMDBMovie | null> => {
+    const fetchMatch = async (withYear: boolean) => {
+      const params = new URLSearchParams({
+        api_key: TMDB_API_KEY!,
+        query: ref.title,
+        include_adult: "false",
+        language: "en-US",
+        page: "1",
+      });
+      if (withYear && ref.year) {
+        params.set(targetType === "tv" ? "first_air_date_year" : "primary_release_year", String(ref.year));
+      }
+      const res = await fetch(`${TMDB_BASE_URL}/search/${targetType}?${params.toString()}`);
+      if (!res.ok) return [];
+      const data = await res.json();
+      return Array.isArray(data?.results) ? data.results : [];
+    };
+
+    let candidates = await fetchMatch(Boolean(ref.year));
+    if (candidates.length === 0 && ref.year) {
+      candidates = await fetchMatch(false);
+    }
+
+    if (candidates.length === 0) return null;
+
+    const getName = (item: any) =>
+      targetType === "tv"
+        ? typeof item?.name === "string"
+          ? item.name.trim()
+          : ""
+        : typeof item?.title === "string"
+        ? item.title.trim()
+        : "";
+
+    const targetLower = ref.title.toLowerCase();
+    const match =
+      candidates.find(
+        (item: any) => item?.id && item?.poster_path && getName(item).toLowerCase() === targetLower
+      ) ||
+      candidates.find((item: any) => item?.id && item?.poster_path && getName(item)) ||
+      candidates.find((item: any) => item?.id && getName(item));
+
+    if (!match) return null;
+
+    const entry = normalizeSearchEntry(match, targetType);
+    if (!entry) return null;
+    if (!entry.year && ref.year) {
+      entry.year = ref.year;
+    }
+    return entry;
+  };
+
   const settled = await Promise.allSettled(
     uniqueRefs.map(async (ref): Promise<SearchTMDBMovie | null> => {
-      const fetchMatch = async (withYear: boolean) => {
-        const params = new URLSearchParams({
-          api_key: TMDB_API_KEY,
-          query: ref.title,
-          include_adult: "false",
-          language: "en-US",
-          page: "1",
-        });
-        if (withYear && ref.year) {
-          params.set("primary_release_year", String(ref.year));
-        }
-        const res = await fetch(`${TMDB_BASE_URL}/search/movie?${params.toString()}`);
-        if (!res.ok) return [];
-        const data = await res.json();
-        return Array.isArray(data?.results) ? data.results : [];
-      };
-
-      let candidates = await fetchMatch(Boolean(ref.year));
-      if (candidates.length === 0 && ref.year) {
-        candidates = await fetchMatch(false);
-      }
-
-      if (candidates.length === 0) return null;
-
-      const targetLower = ref.title.toLowerCase();
-      const match =
-        candidates.find(
-          (item: any) =>
-            item?.id &&
-            item?.poster_path &&
-            typeof item?.title === "string" &&
-            item.title.trim().toLowerCase() === targetLower
-        ) ||
-        candidates.find((item: any) => item?.id && item?.poster_path && item?.title) ||
-        candidates.find((item: any) => item?.id && item?.title);
-
-      if (!match) return null;
-
-      const year = match.release_date
-        ? parseInt(String(match.release_date).split("-")[0], 10) || ref.year || 0
-        : ref.year || 0;
-      const genresList: string[] = (match.genre_ids || [])
-        .map((gid: number) => GENRES[gid])
-        .filter(Boolean);
-      const posterUrl = match.poster_path
-        ? `https://image.tmdb.org/t/p/w500${match.poster_path}`
-        : null;
-      const overview =
-        typeof match.overview === "string" && match.overview.trim().length > 0
-          ? match.overview.trim()
-          : "No synopsis available.";
-      const rating = match.vote_average ? parseFloat(Number(match.vote_average).toFixed(1)) : 0;
-
-      return {
-        id: String(match.id),
-        title: String(match.title).trim(),
-        year,
-        genre: genresList.join(", ") || "Unknown",
-        genres: genresList,
-        duration: "",
-        synopsis: overview,
-        overview,
-        poster_url: posterUrl,
-        poster: posterUrl,
-        rating,
-        imdb_id: null,
-        trailer_key: null,
-      };
+      const primary = await searchSingleType(ref, ref.type);
+      if (primary) return primary;
+      const fallbackType: MediaType = ref.type === "tv" ? "movie" : "tv";
+      return await searchSingleType(ref, fallbackType);
     })
   );
 
@@ -913,4 +1298,3 @@ export async function enrichChatMovies(refs: ChatMovieRef[]): Promise<SearchTMDB
 
   return enriched;
 }
-

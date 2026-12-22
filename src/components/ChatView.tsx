@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import Markdown from "react-markdown";
 import { fetchWithUser } from "../lib/api";
+import { isTvMedia } from "../lib/media";
 import WatchProviders from "./WatchProviders";
 import SentimentPicker, { type MovieSentiment } from "./SentimentPicker";
 import ChatMovieCards, {
@@ -810,6 +811,11 @@ export default function ChatView({
                       </h2>
 
                       <div className="flex flex-wrap items-center gap-1.5 mt-2 text-xs text-white/55">
+                        {isTvMedia(selectedMovie) && (
+                          <span className="text-[10px] font-medium uppercase tracking-wider px-1.5 py-0.5 rounded bg-white/10 text-white/70">
+                            TV
+                          </span>
+                        )}
                         {selectedMovie.year > 0 && (
                           <span className="px-2.5 py-0.5 rounded-full bg-white/[0.04] border border-white/10">
                             {selectedMovie.year}
@@ -879,7 +885,7 @@ export default function ChatView({
                   {/* Watchlist / Watched / Not Watched */}
                   <div>
                     <h3 className="text-[11px] font-medium uppercase tracking-widest text-white/40 mb-2.5">
-                      Log Film
+                      {isTvMedia(selectedMovie) ? "Log Series" : "Log Film"}
                     </h3>
                     <div className="flex flex-wrap items-center gap-2">
                       {DETAIL_ACTION_BUTTONS.map(({ action, label, icon: Icon }) => {
@@ -1007,7 +1013,7 @@ export default function ChatView({
                       className="w-full h-full border-0"
                     />
                   ) : (
-                    <p className="text-sm text-white/45">Trailer unavailable for this film.</p>
+                    <p className="text-sm text-white/45">Trailer unavailable for this title.</p>
                   )}
                 </div>
               </motion.div>

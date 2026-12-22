@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { Bookmark, Check, Play, Star, Film } from "lucide-react";
 import { fetchWithUser } from "../lib/api";
+import { isTvMedia, getMediaType, type MediaType } from "../lib/media";
 import type { MovieSentiment } from "./SentimentPicker";
 
 export type ChatMovieAction = "Watched" | "Watchlist" | "Pass";
@@ -19,6 +20,7 @@ export interface ChatMovie {
   rating: number;
   imdb_id?: string | null;
   trailer_key?: string | null;
+  media_type?: MediaType;
   userAction: ChatMovieAction | null;
   sentiment?: MovieSentiment | null;
 }
@@ -83,6 +85,7 @@ export function toggleChatMovieSwipe(
           rating: movie.rating,
           imdb_id: extraMeta?.imdb_id ?? movie.imdb_id ?? null,
           trailer_key: extraMeta?.trailer_key ?? movie.trailer_key ?? null,
+          media_type: getMediaType(movie),
         },
       }),
     }).then((res) => {
@@ -152,6 +155,13 @@ function ChatMovieCard({
           />
         ) : (
           <Film className="w-6 h-6 text-white/25" aria-hidden="true" />
+        )}
+
+        {/* TV Badge */}
+        {isTvMedia(movie) && (
+          <span className="absolute top-2 left-2 z-10 pointer-events-none px-1.5 py-0.5 rounded bg-black/70 backdrop-blur-sm border border-white/15 text-[10px] font-semibold uppercase tracking-wider text-white/85 leading-none">
+            TV
+          </span>
         )}
 
         {/* Bottom gradient for readable year + rating */}
@@ -243,7 +253,7 @@ export default function ChatMovieCards({
     <div
       className="flex gap-3 overflow-x-auto pb-2 snap-x custom-scrollbar"
       role="group"
-      aria-label="Recommended movies"
+      aria-label="Recommended titles"
     >
       {movies.map((movie) => (
         <ChatMovieCard

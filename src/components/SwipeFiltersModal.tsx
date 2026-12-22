@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef, useId, type PointerEvent, type SyntheticEvent } from "react";
 import { X } from "lucide-react";
+import type { MediaType } from "../lib/media";
 
 export type DecadeFilter =
   | "2020s"
@@ -27,28 +28,40 @@ export const DEFAULT_SWIPE_FILTERS: SwipeFilters = {
   minRating: null,
 };
 
-export function countActiveSwipeFilters(filters: SwipeFilters): number {
+export function countActiveSwipeFilters(
+  filters: SwipeFilters,
+  mediaType: MediaType = "movie"
+): number {
   return (
     filters.genres.length +
     (filters.decade ? 1 : 0) +
-    (filters.runtime ? 1 : 0) +
+    (mediaType === "movie" && filters.runtime ? 1 : 0) +
     (filters.minRating !== null ? 1 : 0)
   );
 }
 
-export function buildMoviesQueryUrl(page: number, filters: SwipeFilters): string {
-  const params = new URLSearchParams({ page: String(page) });
+export function buildMoviesQueryUrl(
+  page: number,
+  filters: SwipeFilters,
+  mediaType: MediaType = "movie"
+): string {
+  const params = new URLSearchParams({
+    page: String(page),
+    mediaType,
+  });
   if (filters.genres.length > 0) params.set("genres", filters.genres.join(","));
   if (filters.decade) params.set("decade", filters.decade);
-  if (filters.runtime === "lte-90") params.set("maxRuntime", "90");
-  else if (filters.runtime === "lte-120") params.set("maxRuntime", "120");
-  else if (filters.runtime === "lte-150") params.set("maxRuntime", "150");
-  else if (filters.runtime === "gte-150") params.set("minRuntime", "150");
+  if (mediaType === "movie") {
+    if (filters.runtime === "lte-90") params.set("maxRuntime", "90");
+    else if (filters.runtime === "lte-120") params.set("maxRuntime", "120");
+    else if (filters.runtime === "lte-150") params.set("maxRuntime", "150");
+    else if (filters.runtime === "gte-150") params.set("minRuntime", "150");
+  }
   if (filters.minRating !== null) params.set("minRating", String(filters.minRating));
   return `/api/movies?${params.toString()}`;
 }
 
-const GENRE_OPTIONS: { id: number; label: string }[] = [
+export const MOVIE_GENRE_OPTIONS: { id: number; label: string }[] = [
   { id: 28, label: "Action" },
   { id: 12, label: "Adventure" },
   { id: 16, label: "Animation" },
@@ -68,6 +81,26 @@ const GENRE_OPTIONS: { id: number; label: string }[] = [
   { id: 10752, label: "War" },
   { id: 37, label: "Western" },
 ];
+
+export const TV_GENRE_OPTIONS: { id: number; label: string }[] = [
+  { id: 10759, label: "Action & Adventure" },
+  { id: 16, label: "Animation" },
+  { id: 35, label: "Comedy" },
+  { id: 80, label: "Crime" },
+  { id: 99, label: "Documentary" },
+  { id: 18, label: "Drama" },
+  { id: 10751, label: "Family" },
+  { id: 10762, label: "Kids" },
+  { id: 9648, label: "Mystery" },
+  { id: 10765, label: "Sci-Fi & Fantasy" },
+  { id: 10768, label: "War & Politics" },
+  { id: 37, label: "Western" },
+];
+
+export function getValidGenreIdsForMediaType(mediaType: MediaType): Set<number> {
+  const list = mediaType === "tv" ? TV_GENRE_OPTIONS : MOVIE_GENRE_OPTIONS;
+  return new Set(list.map((g) => g.id));
+}
 
 const ERA_OPTIONS: { value: DecadeFilter | null; label: string }[] = [
   { value: null, label: "Any" },
@@ -174,6 +207,7 @@ function isPointerOutsideDialog(
 
 interface SwipeFiltersModalProps {
   isOpen: boolean;
+  mediaType: MediaType;
   filters: SwipeFilters;
   onClose: () => void;
   onApply: (nextFilters: SwipeFilters) => void;
@@ -181,6 +215,7 @@ interface SwipeFiltersModalProps {
 
 export default function SwipeFiltersModal({
   isOpen,
+  mediaType,
   filters,
   onClose,
   onApply,
@@ -274,16 +309,18 @@ export default function SwipeFiltersModal({
   };
 
   const handleApplyClick = () => {
+    const validGenreIds = getValidGenreIdsForMediaType(mediaType);
     onApply({
-      genres: [...draft.genres],
+      genres: draft.genres.filter((id) => validGenreIds.has(id)),
       decade: draft.decade,
-      runtime: draft.runtime,
+      runtime: mediaType === "tv" ? null : draft.runtime,
       minRating: draft.minRating,
     });
     onClose();
   };
 
-  const draftCount = countActiveSwipeFilters(draft);
+  const genreOptions = mediaType === "tv" ? TV_GENRE_OPTIONS : MOVIE_GENRE_OPTIONS;
+  const draftCount = countActiveSwipeFilters(draft, mediaType);
 
   return (
     <dialog
@@ -322,7 +359,7 @@ export default function SwipeFiltersModal({
             Genres
           </h3>
           <div className="flex flex-wrap gap-2">
-            {GENRE_OPTIONS.map((genre) => {
+            {genreOptions.map((genre) => {
               const active = draft.genres.includes(genre.id);
               return (
                 <button
@@ -366,32 +403,34 @@ export default function SwipeFiltersModal({
           </div>
         </div>
 
-        {/* Runtime */}
-        <div role="group" aria-labelledby={runtimeHeadingId}>
-          <h3 id={runtimeHeadingId} className={SECTION_LABEL_CLASS}>
-            Runtime
-          </h3>
-          <div className={SEGMENT_TRACK_CLASS}>
-            {RUNTIME_OPTIONS.map((rt) => {
-              const active = draft.runtime === rt.value;
-              return (
-                <button
-                  key={rt.label}
-                  type="button"
-                  onClick={() => setDraft((prev) => ({ ...prev, runtime: rt.value }))}
-                  aria-pressed={active}
-                  className={`${SEGMENT_BASE_CLASS} ${
-                    active
-                      ? "bg-white text-black font-semibold shadow-sm"
-                      : "text-white/50 hover:text-white/80 font-medium"
-                  }`}
-                >
-                  {rt.label}
-                </button>
-              );
-            })}
+        {/* Runtime (Movies only) */}
+        {mediaType === "movie" && (
+          <div role="group" aria-labelledby={runtimeHeadingId}>
+            <h3 id={runtimeHeadingId} className={SECTION_LABEL_CLASS}>
+              Runtime
+            </h3>
+            <div className={SEGMENT_TRACK_CLASS}>
+              {RUNTIME_OPTIONS.map((rt) => {
+                const active = draft.runtime === rt.value;
+                return (
+                  <button
+                    key={rt.label}
+                    type="button"
+                    onClick={() => setDraft((prev) => ({ ...prev, runtime: rt.value }))}
+                    aria-pressed={active}
+                    className={`${SEGMENT_BASE_CLASS} ${
+                      active
+                        ? "bg-white text-black font-semibold shadow-sm"
+                        : "text-white/50 hover:text-white/80 font-medium"
+                    }`}
+                  >
+                    {rt.label}
+                  </button>
+                );
+              })}
+            </div>
           </div>
-        </div>
+        )}
 
         {/* Min Rating */}
         <div role="group" aria-labelledby={ratingHeadingId}>
