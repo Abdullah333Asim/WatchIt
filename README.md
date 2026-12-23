@@ -1,21 +1,21 @@
 # WatchIt
 
-WatchIt is an installable, AI-powered movie and TV discovery Progressive Web App built with React, Express, and PostgreSQL. It combines a gesture- and keyboard-driven swipe deck, a taste-aware Gemini recommendation chat, public watchlist profiles, and real-time collaborative Movie Night rooms.
+WatchIt is an installable movie and TV discovery Progressive Web App built with React 19, Express, Drizzle ORM, and Neon PostgreSQL. It pairs a TMDB-backed swipe deck and personal watch tracker with a taste-aware Gemini recommendation chat, shareable public profiles, and collaborative Movie Night voting rooms.
 
-**Live Demo:** https://watch-it-rn.vercel.app/
+**Live Demo:** https://watchit-ai.vercel.app/
 
-**Stack:** React 19, TypeScript, Tailwind CSS 4, Motion (Framer Motion), Vite 6, Express, Drizzle ORM, Neon PostgreSQL, Firebase Auth, TMDB API, Google Gemini, Vercel.
+**Stack:** React 19, TypeScript, Tailwind CSS 4, Motion, Vite 6, Express 4, esbuild, Drizzle ORM, Neon PostgreSQL, Firebase Auth, TMDB API v3, Google Gemini, Vercel.
 
 ---
 
 ## Core Features
 
-- **Discovery Swipe Deck:** Gesture- and keyboard-driven (`WASD`, arrow keys, and `Z` / `Ctrl+Z` undo) Movies and TV deck powered by TMDB, with genre, decade/era, runtime, and minimum-rating filters plus 7-day cooldown recycling for skipped titles.
-- **AI Cinema Concierge:** Conversational Gemini-backed recommendation chat (with OpenRouter race fallback) featuring multi-thread history, instant cached thread switching, interactive movie/TV cards, and taste-aware suggestions grounded in watch history and sentiment signals.
-- **Unified Tracking & Sentiment:** Log titles as `Watched`, `Watchlist`, or `Pass` (`Not Watched`) with granular sentiment ratings (`Loved`, `Meh`, `Disliked`), unified detail modals (YouTube trailers, main cast, TMDB reviews, IMDb/TMDb links, and regional watch providers), and global Quick Search (`Ctrl+K` / `Cmd+K`).
-- **Shareable Public Profiles (`/u/:username`):** Privacy-controlled public watchlists and watched histories accessible without sign-in, with one-click list logging for authenticated visitors.
-- **Collaborative Movie Night (`/room/:code`):** Shared swiping rooms with 6-character invite codes, optional host watchlist blending, consensus match alerts when all participants vote yes, and compact serverless-friendly polling.
-- **Installable PWA:** Workbox-managed app shell (`vite-plugin-pwa`) that excludes `/api/*` from navigation fallbacks, custom adaptive home-screen icons, route/modal code splitting with isolated vendor chunks, and GPU-composited mobile animations.
+- **Discovery Swipe Deck:** Movies and TV deck sourced from TMDB with genre, decade/era, movie runtime, and minimum-rating filters. Supports drag gestures, keyboard controls (`WASD` and arrow keys), undo (`Z` and `Backspace`), and a 7-day cooldown before recycling skipped (`Pass`) titles.
+- **AI Cinema Concierge:** Multi-thread recommendation chat powered by Google Gemini (`@google/genai`, raced with OpenRouter when configured, plus a local fallback). Persists conversation threads, embeds interactive TMDB-enriched title cards hydrated with live user swipe state, and grounds picks in `Watched`, `Loved`/`Meh`/`Disliked`, `Watchlist`, and `Not Interested` history.
+- **Unified Tracking & Sentiment:** Tracks titles across `Watchlist`, `Watched`, `Pass` (`Not Watched`), and `Not Interested`, with `Loved`, `Meh`, and `Disliked` sentiment ratings on watched entries. Includes unified detail modals (YouTube trailers, main cast, TMDB reviews, IMDb/TMDb links, and regional streaming availability) and global Quick Search (`Ctrl+K` / `Cmd+K`).
+- **Shareable Public Profiles (`/u/:username`):** Opt-in public watchlists and watched histories accessible without authentication, with direct list logging for signed-in visitors.
+- **Collaborative Movie Night (`/room/:code`):** Shared swiping rooms using 6-character invite codes, configurable media type, genre, era, and minimum-rating filters, optional host watchlist blending into a frozen deck (up to 30 titles), unanimous match alerts when all participants (2+) vote `yes`, and compact polling (`?compact=1`).
+- **Installable PWA:** Managed via `vite-plugin-pwa` (Workbox `autoUpdate`) with `/api/*` and `/__*` excluded from SPA navigation fallbacks, `NetworkOnly` handling for `/api/*`, adaptive/maskable icons, `React.lazy` view and modal splitting, and isolated vendor chunks (`vendor-react`, `vendor-motion`, `vendor-firebase`, `vendor-lucide`).
 
 ---
 
@@ -23,31 +23,31 @@ WatchIt is an installable, AI-powered movie and TV discovery Progressive Web App
 
 | Layer | Technologies | Notes |
 | :--- | :--- | :--- |
-| **Frontend** | React 19, TypeScript, Tailwind CSS 4, Motion (`motion/react`), Lucide React, Vite 6 | Route/modal `React.lazy` splitting, vendor chunks (`react`, `motion`, `firebase`, `lucide`), `vite-plugin-pwa` |
-| **Backend / Serverless** | Express 4, TypeScript, `esbuild` | Local dev via `tsx watch app.ts` with Vite middleware; production API bundled to `api/index.js` |
-| **Database** | Neon PostgreSQL, Drizzle ORM (`drizzle-orm`, `pg`) | Pooled connections (`max: 10`, TCP keep-alive), composite B-tree and partial indexes |
-| **Authentication** | Firebase Auth (Google OAuth & Email/Password), `firebase-admin`, Guest HS256 JWT (`bcryptjs`, `jsonwebtoken`) | `requireAuth` / `optionalAuth` middleware with per-process user sync caching and rate limiting |
-| **External APIs** | TMDB API v3, Google Gemini (`@google/genai`), OpenRouter (`openai` SDK) | Metadata, trailers, credits, reviews, and regional streaming providers; AI provider racing with local fallback |
-| **Deployment** | Vercel | Static SPA build in `dist/`, single serverless function at `api/index.js` (`maxDuration: 30`), Vercel Analytics |
+| **Frontend** | React 19, TypeScript 5.8, Tailwind CSS 4, Motion (`motion/react`), Lucide React, `react-markdown`, Vite 6, `vite-plugin-pwa` | `React.lazy` view/modal splitting, split vendor chunks, `@vercel/analytics` |
+| **Backend / Serverless** | Express 4, TypeScript, `esbuild`, `tsx` | Local dev via `tsx watch app.ts` with Vite middleware; production serverless API bundled to `api/index.js` |
+| **Database** | Neon PostgreSQL, Drizzle ORM (`drizzle-orm`, `pg`) | Pooled `pg.Pool` (`max: 10`, TCP keep-alive, 15s connect timeout) with composite B-tree indexes |
+| **Auth** | Firebase Auth (Google OAuth & Email/Password), `firebase-admin`, Guest HS256 JWT (`bcryptjs`, `jsonwebtoken`) | `requireAuth` / `optionalAuth` middleware, per-process user sync cache, sliding-window rate limiters |
+| **External APIs** | TMDB API v3, Google Gemini (`@google/genai`), OpenRouter (`openai` SDK, optional) | Metadata, trailers, credits, reviews, and regional watch providers; Gemini/OpenRouter racing |
+| **Deployment** | Vercel | Static SPA in `dist/`, single serverless function at `api/index.js` (`maxDuration: 30`) |
 
 ---
 
 ## Database Schema
 
-All schema definitions live in [`src/db/schema.ts`](src/db/schema.ts) and target PostgreSQL via Drizzle ORM:
+Schema definitions live in [`src/db/schema.ts`](src/db/schema.ts) and target PostgreSQL via Drizzle ORM:
 
-| Table | Purpose | Key Columns & Indexes |
+| Table | Purpose | Keys & Indexes |
 | :--- | :--- | :--- |
-| `users` | User accounts, public handles, privacy flags, and taste metadata | PK `id`; unique `LOWER(username)` (partial); index on `name` |
-| `movies` | Cached TMDB movie and TV metadata (posters, ratings, runtime, trailers, IMDb IDs) | PK `id`; index on `media_type`; partial index on `rating DESC NULLS LAST` for poster walls |
-| `swipes` | Per-user `Watched`, `Watchlist`, `Pass`, and `Not Interested` logs plus `sentiment` | Composite PK `(user_id, movie_id)`; indexes on `(user_id, action)`, `(user_id, timestamp DESC)`, `(user_id, action, timestamp DESC)` |
-| `conversations` | AI chat thread metadata per user | PK `id`; indexes on `user_id` and `(user_id, updated_at DESC)` |
-| `messages` | User and assistant chat turns (embedded TMDB card metadata stored inline) | PK `id`; indexes on `conversation_id` and `(conversation_id, timestamp ASC)` |
-| `movie_night_rooms` | Collaborative room definitions, active status, filters, and frozen JSON card decks | PK `id`; unique `code`; indexes on `host_id`, `status`, and `(UPPER(code), status)` |
-| `room_participants` | Active members joined to a Movie Night room | Composite PK `(room_id, user_id)`; indexes on `room_id`, `user_id`, `(room_id, joined_at ASC)` |
-| `room_votes` | Per-user `yes` / `no` votes on room deck titles for unanimous match calculation | Composite PK `(room_id, user_id, movie_id)`; indexes on `room_id` and `(room_id, movie_id)` |
+| `users` | Accounts, optional public `username`, `bio`, `avatar_url`, `taste_dna`, guest `password` hash, and `is_public` flag | PK `id`; index on `name` |
+| `movies` | Cached TMDB movie and TV metadata (`title`, `year`, `genre`, `duration`, `synopsis`, `poster_url`, `rating`, `imdb_id`, `trailer_key`, `media_type`) | PK `id`; index on `media_type` |
+| `swipes` | Per-user actions (`Watched`, `Watchlist`, `Pass`, `Not Interested`) and `sentiment` (`loved`, `meh`, `disliked`) | Composite PK `(user_id, movie_id)`; indexes on `user_id`, `(user_id, action)`, `(user_id, timestamp)`, `(user_id, action, timestamp)` |
+| `conversations` | AI chat thread metadata per user (`title`, `updated_at`) | PK `id`; indexes on `user_id`, `(user_id, updated_at)` |
+| `messages` | User and assistant chat messages (TMDB card payloads stored inline in hidden markers) | PK `id`; indexes on `conversation_id`, `(conversation_id, timestamp)` |
+| `movie_night_rooms` | Collaborative rooms (`code`, `host_id`, `media_type`, `filters_json`, frozen `deck_json`, `status`, `created_at`) | PK `id`; unique `code`; indexes on `host_id`, `status` |
+| `room_participants` | Active users joined to a Movie Night room (`joined_at`) | Composite PK `(room_id, user_id)`; indexes on `room_id`, `user_id`, `(room_id, joined_at)` |
+| `room_votes` | Per-user `yes` / `no` votes on room deck items (`voted_at`) | Composite PK `(room_id, user_id, movie_id)`; indexes on `room_id`, `(room_id, movie_id)` |
 
-**Collision-Safe Movie/TV ID Strategy:** TMDB assigns separate numeric IDs to movies and TV series, so movie IDs overlap with TV IDs. WatchIt stores movies under their raw numeric TMDB ID (e.g., `27205`) and prefixes TV series IDs with `tv-` (e.g., `tv-95396`) alongside an explicit `media_type` (`movie` | `tv`) column. This prevents primary-key collisions across `movies`, `swipes`, and `room_votes`.
+**`tv-` ID Prefix Strategy:** TMDB uses separate numeric ID spaces for movies and TV series, which can overlap. WatchIt stores movies using their raw numeric TMDB ID (for example, `27205`) and prefixes TV series IDs with `tv-` (for example, `tv-95396`) alongside an explicit `media_type` (`movie` | `tv`) column. This prevents primary-key collisions across `movies`, `swipes`, and `room_votes`.
 
 ---
 
@@ -55,13 +55,13 @@ All schema definitions live in [`src/db/schema.ts`](src/db/schema.ts) and target
 
 ### Prerequisites
 
-- **Node.js 22.x** and `npm`
-- **Neon PostgreSQL** database (pooled `-pooler` connection string recommended)
-- **Firebase project** with Web SDK credentials and a service account JSON for `firebase-admin`
-- **TMDB API v3 key**
-- **Google Gemini API key** (plus optional OpenRouter API key)
+- Node.js `22.x` and `npm`
+- PostgreSQL database (Neon pooled `-pooler` connection string recommended)
+- Firebase project (Web SDK config and a service account JSON for `firebase-admin`)
+- TMDB API v3 key
+- Google Gemini API key (optional OpenRouter API key for AI racing)
 
-### Installation & Running Locally
+### Setup & Commands
 
 1. Clone the repository and install dependencies:
 
@@ -71,13 +71,13 @@ All schema definitions live in [`src/db/schema.ts`](src/db/schema.ts) and target
    npm install
    ```
 
-2. Create your local environment file from the template and populate all required keys:
+2. Copy the environment template and fill in your credentials:
 
    ```bash
    cp .env.example .env
    ```
 
-   Required variables include `DATABASE_URL`, `JWT_SECRET`, `TMDB_API_KEY`, `GEMINI_API_KEY`, `FIREBASE_SERVICE_ACCOUNT_JSON`, and the `VITE_FIREBASE_*` client config values. See [`.env.example`](.env.example) for the complete grouped list.
+   Configure `DATABASE_URL`, `VITE_FIREBASE_*`, `FIREBASE_SERVICE_ACCOUNT_JSON`, `JWT_SECRET`, `TMDB_API_KEY`, `GEMINI_API_KEY`, and optionally `OPENROUTER_API_KEY` and `APP_URL`. Refer to [`.env.example`](.env.example) for all supported variables.
 
 3. Push the Drizzle schema to PostgreSQL:
 
@@ -85,34 +85,40 @@ All schema definitions live in [`src/db/schema.ts`](src/db/schema.ts) and target
    npm run db:push
    ```
 
-4. Start the local full-stack development server (Express API + Vite HMR middleware on `http://localhost:3000`):
+4. Run the local full-stack dev server (Express API + Vite HMR middleware on `http://localhost:3000`):
 
    ```bash
    npm run dev
    ```
 
-### Available Scripts
+5. Build the frontend and serverless API bundle:
 
-| Command | Description |
+   ```bash
+   npm run build
+   ```
+
+### Scripts
+
+| Command | Action |
 | :--- | :--- |
-| `npm run dev` | Starts `app.ts` via `tsx watch` with Vite dev middleware on `PORT` (default `3000`). |
-| `npm run build` | Builds the Vite SPA into `dist/` and bundles `app.ts` via `esbuild` into `api/index.js`. |
-| `npm run build:server` | Bundles the standalone Node server into `dist/server.cjs` with sourcemaps. |
-| `npm run start` | Runs the standalone production bundle (`node dist/server.cjs`). |
-| `npm run lint` | Runs strict TypeScript typechecking (`tsc --noEmit`). |
-| `npm run db:push` | Pushes [`src/db/schema.ts`](src/db/schema.ts) changes via `drizzle-kit push`. |
-| `npm run clean` | Removes the `dist/` build directory. |
+| `npm run dev` | Runs `app.ts` via `tsx watch` with Vite dev middleware on `PORT` (default `3000`). |
+| `npm run build` | Builds the Vite SPA to `dist/` and bundles `app.ts` via `esbuild` to `api/index.js`. |
+| `npm run build:server` | Bundles the standalone Node server to `dist/server.cjs` with sourcemaps. |
+| `npm run start` | Runs the standalone bundle (`node dist/server.cjs`). |
+| `npm run lint` | Runs TypeScript typechecking (`tsc --noEmit`). |
+| `npm run db:push` | Pushes [`src/db/schema.ts`](src/db/schema.ts) to PostgreSQL via `drizzle-kit push`. |
+| `npm run clean` | Deletes the `dist/` directory. |
 
 ---
 
 ## Deployment (Vercel)
 
-WatchIt is configured for Vercel via [`vercel.json`](vercel.json):
+Production deployment is configured in [`vercel.json`](vercel.json):
 
-- **Build & Serverless API Bundling:** `npm run build` compiles the Vite frontend to `dist/` and bundles the Express app (`app.ts`) with `esbuild` (`--target=node20 --format=cjs --packages=external`) into a single Vercel Function at `api/index.js` (`maxDuration: 30`).
-- **SPA & API Rewrites:** `/api/(.*)` routes to `/api/index.js`. Deep links such as `/u/:username` and `/room/:code` rewrite cleanly to `/index.html`, while excluding `/api/*`, `manifest.webmanifest`, `sw.js`, `registerSW.js`, `workbox-*.js`, and static assets.
-- **Caching Headers:**
-  - `vercel.json` serves `sw.js`, `registerSW.js`, and `manifest.webmanifest` with `Cache-Control: public, max-age=0, must-revalidate` so PWA updates propagate promptly.
-  - Read-only, non-user-specific TMDB proxy endpoints (`/api/movies/:id`, `/reviews`, `/credits`, `/trailer`, `/providers`, `/api/public/posters`) return `Cache-Control: public, s-maxage=3600, stale-while-revalidate=86400` (with `Vary: x-vercel-ip-country` on watch providers).
-  - Authenticated and user-specific routes enforce `Cache-Control: private, no-store`.
-- **Database Pooling:** Set `DATABASE_URL` in Vercel project environment variables to Neon's pooled (`-pooler`) connection string with `sslmode=verify-full`. The client API helper also silently retries idempotent `GET` requests up to twice on `503` responses to absorb Neon serverless compute wake-ups.
+- **SPA & Firebase Auth Proxy Rewrites:** Requests to `/api/(.*)` route to `/api/index.js`. Two Firebase Auth proxy rewrites (`/__/auth/:match*` and `/__/firebase/init.json` -> `https://watchit-prod-420d6.firebaseapp.com/...`) sit above the catch-all SPA rewrite so Google OAuth popups run under `watchit-ai.vercel.app` (with `VITE_FIREBASE_AUTH_DOMAIN=watchit-ai.vercel.app` and the domain added to Firebase Authorized Domains). Explicit `/u/(.*)` and `/room/(.*)` rewrites plus the catch-all rule serve `/index.html` while excluding `/api/*`, PWA manifests/workers, and static asset extensions.
+- **Serverless Bundling (`esbuild`):** `npm run build` compiles the SPA into `dist/` and bundles `app.ts` with `esbuild --bundle --platform=node --target=node20 --format=cjs --packages=external` into a single Vercel Function at `api/index.js` (`maxDuration: 30`).
+- **Edge Caching Headers:**
+  - `vercel.json` sets `Cache-Control: public, max-age=0, must-revalidate` on `sw.js`, `registerSW.js`, and `manifest.webmanifest`.
+  - Public read-only TMDB proxy endpoints (`/api/public/posters`, `/api/movies/:id`, `/reviews`, `/credits`, `/trailer`, `/providers`) return `Cache-Control: public, s-maxage=3600, stale-while-revalidate=86400` (with `Vary: x-vercel-ip-country` on `/providers`).
+  - Authenticated endpoints set `Cache-Control: private, no-store` via `requireAuth`.
+- **Neon `-pooler` Connection Strings:** Set `DATABASE_URL` in Vercel environment variables to Neon's pooled (`-pooler`) connection string with `sslmode=verify-full` to avoid connection exhaustion across serverless invocations. On the client, `fetchWithUser` in [`src/lib/api.ts`](src/lib/api.ts) retries idempotent `GET` requests up to twice (`700ms`, `1400ms`) on `503` responses to absorb Neon compute wake-ups.

@@ -37,6 +37,18 @@
       "destination": "/api/index.js"
     },
     {
+      "source": "/__/auth/:match*",
+      "destination": "https://watchit-prod-420d6.firebaseapp.com/__/auth/:match*"
+    },
+    {
+      "source": "/__/firebase/init.json",
+      "destination": "https://watchit-prod-420d6.firebaseapp.com/__/firebase/init.json"
+    },
+    {
+      "source": "/u/(.*)",
+      "destination": "/index.html"
+    },
+    {
       "source": "/room/(.*)",
       "destination": "/index.html"
     },
