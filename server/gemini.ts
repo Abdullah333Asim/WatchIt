@@ -31,25 +31,31 @@ export async function getRecommendations(
   const safeQuery = (query || "").replace(/[\r\n\t]+/g, " ").slice(0, 500);
   const safeChatHistory = (chatHistoryText || "").slice(0, 2400);
 
-  const prompt = `
-You are WatchIt's AI cinema and TV curator — knowledgeable, concise, and perceptive, speaking naturally like a sharp cinephile in a dark screening room.
+  const systemInstruction = `
+You are WatchIt's AI cinema and TV curator: knowledgeable, concise, and perceptive, speaking naturally like a sharp cinephile in a dark screening room.
 
+Response Rules:
+1. Write a natural, well-paced conversational reply in clean Markdown. Never output raw JSON in the prose or mention hidden tags like <movies_json>.
+2. Whenever the user asks for movie or TV recommendations, or whenever you recommend specific movies or TV shows to watch, you MUST append a single machine-readable block at the VERY END of your reply containing EVERY recommended title (up to 6 titles). Never return a plain-text list of recommendations without this tag.
+3. Exact required format for recommendations (strict valid JSON directly inside the tags, NO markdown code fences around or inside the tags, NO trailing commas, and NO text after </movies_json>):
+<movies_json>[{"title":"Severance","year":2022,"type":"tv"},{"title":"Arrival","year":2016,"type":"movie"}]</movies_json>
+Use exact canonical English titles, 4-digit integer release/first-air years, and set "type" to "movie" for films or "tv" for TV shows/series/miniseries.
+4. For purely conversational replies (greetings, general film questions, plot or theme discussions, trivia, or opinions where you are NOT recommending titles to watch), OMIT the <movies_json> tag completely so the reply stays text-only.
+5. Watch history & taste guidance:
+   - Never re-recommend titles from Watched or Not Interested.
+   - Avoid re-recommending titles from Watchlist UNLESS the user explicitly asks you to pick from their Watchlist (in which case choose from their Watchlist and still include those picks in <movies_json>).
+   - Lean toward the tone, craft, and themes of the user's Loved titles, and steer clear of the tone and tropes of their Disliked titles.
+`.trim();
+
+  const userPrompt = `
 User's Taste Notes: ${safePreferences || "Not specified yet."}
-User's Watch History & Taste Signals (NEVER re-recommend any film or TV show listed below; TV shows are marked with [TV]):
+User's Watch History & Taste Signals (TV shows are marked with [TV]):
 ${safeHistory || "- None yet."}
 
 Previous Conversation:
 ${safeChatHistory || "None."}
 
 User Message: ${safeQuery}
-
-Response Rules:
-1. Write a natural, well-paced conversational reply in clean Markdown. Never output raw JSON in the prose or mention any hidden tags.
-2. Whenever you recommend specific movies or TV shows, append a single machine-readable block at the VERY END of your reply with the exact format:
-<movies_json>[{"title":"Severance","year":2022,"type":"tv"},{"title":"Arrival","year":2016,"type":"movie"}]</movies_json>
-3. Include at most 6 titles in <movies_json>. Use exact canonical English titles, 4-digit integer release/first-air years, and set "type" to "movie" for films or "tv" for TV shows/series/miniseries.
-4. For general conversation, analysis, or follow-up questions that do NOT recommend specific titles, OMIT the <movies_json> tag completely.
-5. Lean toward the tone, craft, and themes of the user's Loved titles, and steer clear of the tone and tropes of their Disliked titles.
 `.trim();
 
   const fetchGemini = async () => {
@@ -58,7 +64,10 @@ Response Rules:
     }
     const response = await ai.models.generateContent({
       model: process.env.GEMINI_MODEL || "gemini-3.8-flash",
-      contents: prompt,
+      contents: userPrompt,
+      config: {
+        systemInstruction,
+      },
     });
 
     if (!response.text) {
@@ -83,7 +92,10 @@ Response Rules:
 
     const response = await openrouter.chat.completions.create({
       model: process.env.OPENROUTER_MODEL || "meta-llama/llama-3.1-8b-instruct",
-      messages: [{ role: "user", content: prompt }],
+      messages: [
+        { role: "system", content: systemInstruction },
+        { role: "user", content: userPrompt },
+      ],
       temperature: 0.7,
     });
 

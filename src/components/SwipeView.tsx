@@ -1409,6 +1409,7 @@ export default function SwipeView({
                       {selectedMovie.poster_url ? (
                         <img
                           src={getMobilePosterUrl(selectedMovie.poster_url)}
+                          loading="lazy"
                           decoding="async"
                           className="w-full h-full object-cover"
                           alt={`Poster for ${selectedMovie.title}`}
@@ -1910,6 +1911,7 @@ const Card = memo(function Card({
           ref={imgRef}
           src={posterSrc} 
           draggable={false}
+          loading={isTop ? "eager" : "lazy"}
           decoding="async"
           fetchPriority={isTop ? "high" : "low"}
           className="absolute inset-0 w-full h-full object-cover pointer-events-none select-none" 

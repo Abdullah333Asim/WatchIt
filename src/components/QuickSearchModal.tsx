@@ -813,6 +813,8 @@ export default function QuickSearchModal({ isOpen, onClose }: QuickSearchModalPr
                           <img
                             src={selectedMovie.poster_url}
                             alt={`Poster for ${selectedMovie.title}`}
+                            loading="lazy"
+                            decoding="async"
                             className="w-full h-full object-cover"
                           />
                         ) : (

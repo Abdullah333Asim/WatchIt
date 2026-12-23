@@ -11,6 +11,65 @@ export interface AuthRequest extends Request {
 }
 
 const JWT_SECRET = process.env.JWT_SECRET || 'super-secret-guest-key';
+if (process.env.NODE_ENV === 'production' && !process.env.JWT_SECRET) {
+  console.warn('[security] JWT_SECRET is not set in production; using fallback secret.');
+}
+
+interface RateLimitOptions {
+  windowMs: number;
+  maxRequests: number;
+  keyPrefix: string;
+  keyGenerator?: (req: AuthRequest) => string;
+}
+
+const MAX_RATE_LIMIT_KEYS = 5000;
+
+export function createRateLimiter({
+  windowMs,
+  maxRequests,
+  keyPrefix,
+  keyGenerator,
+}: RateLimitOptions) {
+  const buckets = new Map<string, number[]>();
+
+  return (req: AuthRequest, res: Response, next: NextFunction) => {
+    const now = Date.now();
+    const cutoff = now - windowMs;
+    const forwarded = req.headers['x-forwarded-for'];
+    const clientIp =
+      (Array.isArray(forwarded) ? forwarded[0] : forwarded)?.split(',')[0]?.trim() ||
+      req.ip ||
+      'unknown';
+    const identity = keyGenerator
+      ? keyGenerator(req)
+      : req.user?.uid
+      ? `u:${req.user.uid}`
+      : `ip:${clientIp}`;
+    const key = `${keyPrefix}:${identity}`;
+
+    const existing = buckets.get(key);
+    const recent = existing ? existing.filter((ts) => ts > cutoff) : [];
+
+    if (recent.length >= maxRequests) {
+      const oldestInWindow = recent[0] ?? now;
+      const retryAfterSec = Math.max(1, Math.ceil((oldestInWindow + windowMs - now) / 1000));
+      res.setHeader('Retry-After', String(retryAfterSec));
+      return res.status(429).json({
+        error: 'Too many requests. Please wait a moment and try again.',
+      });
+    }
+
+    recent.push(now);
+    if (!buckets.has(key) && buckets.size >= MAX_RATE_LIMIT_KEYS) {
+      const oldestKey = buckets.keys().next().value;
+      if (oldestKey !== undefined) {
+        buckets.delete(oldestKey);
+      }
+    }
+    buckets.set(key, recent);
+    return next();
+  };
+}
 
 const MAX_SYNCED_USERS = 2000;
 const syncedUserIds = new Set<string>();
@@ -78,6 +137,7 @@ export const requireAuth = async (
   res: Response,
   next: NextFunction
 ) => {
+  res.setHeader('Cache-Control', 'private, no-store');
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
     return res.status(401).json({ error: 'Unauthorized: Missing token' });

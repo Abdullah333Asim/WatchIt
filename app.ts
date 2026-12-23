@@ -5,7 +5,7 @@ import { users, movies, swipes, conversations, messages, movieNightRooms, roomPa
 import { eq, and, sql, desc, inArray } from "drizzle-orm";
 import { getRecommendations } from "./server/gemini";
 import { randomUUID, randomInt } from "crypto";
-import { requireAuth, optionalAuth, AuthRequest } from "./server/middleware";
+import { requireAuth, optionalAuth, createRateLimiter, AuthRequest } from "./server/middleware";
 import {
   loadPopularMovies,
   loadPopularTvShows,
@@ -39,11 +39,40 @@ const JWT_SECRET = process.env.JWT_SECRET || 'super-secret-guest-key';
 export function createApp() {
   const app = express();
 
-  app.use(express.json({ limit: "50mb" }));
+  app.use(express.json({ limit: "5mb" }));
+
+  // Baseline security headers for all API responses
+  app.use("/api", (_req, res, next) => {
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("X-Frame-Options", "DENY");
+    res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+    next();
+  });
+
+  const authRateLimit = createRateLimiter({
+    windowMs: 10 * 60 * 1000,
+    maxRequests: 25,
+    keyPrefix: "auth",
+  });
+  const profileUpdateRateLimit = createRateLimiter({
+    windowMs: 60 * 1000,
+    maxRequests: 20,
+    keyPrefix: "profile-write",
+  });
+  const roomCreateRateLimit = createRateLimiter({
+    windowMs: 10 * 60 * 1000,
+    maxRequests: 10,
+    keyPrefix: "room-create",
+  });
+
+  const PUBLIC_TMDB_CACHE_CONTROL = "public, s-maxage=3600, stale-while-revalidate=86400";
+  const ALLOWED_SWIPE_ACTIONS = new Set(["Watched", "Watchlist", "Pass", "Not Interested"]);
 
   // Health check — useful for diagnosing Vercel cold-start and env issues
   app.get("/api/health", async (_req, res) => {
+    res.setHeader("Cache-Control", "no-store");
     const checks: Record<string, unknown> = {
+      status: "ok",
       env: {
         hasFirebaseServiceAccount: !!process.env.FIREBASE_SERVICE_ACCOUNT_JSON,
         hasTmdbKey: !!process.env.TMDB_API_KEY,
@@ -58,7 +87,9 @@ export function createApp() {
       await db.execute(sql`SELECT 1`);
       checks.database = "ok";
     } catch (e: any) {
-      checks.database = `error: ${e.message}`;
+      console.error("Health check DB error:", e?.message || e);
+      checks.status = "degraded";
+      checks.database = "error";
     }
     res.json(checks);
   });
@@ -83,19 +114,25 @@ export function createApp() {
             .filter((url) => url.length > 0)
         )
       );
-      res.setHeader("Cache-Control", "public, max-age=3600");
+      res.setHeader("Cache-Control", PUBLIC_TMDB_CACHE_CONTROL);
       res.json({ posters });
     } catch (error) {
       console.error("Get public posters error", error);
-      res.setHeader("Cache-Control", "public, max-age=300");
+      res.setHeader("Cache-Control", "no-store");
       res.json({ posters: [] });
     }
   });
 
   // Guest Auth Routes
-  app.post("/api/auth/register", async (req, res) => {
-    const { username, password } = req.body;
-    if (!username || !password) return res.status(400).json({ error: "Username and password required" });
+  app.post("/api/auth/register", authRateLimit, async (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    const { username, password } = req.body ?? {};
+    if (typeof username !== "string" || typeof password !== "string" || !username.trim() || !password) {
+      return res.status(400).json({ error: "Username and password required" });
+    }
+    if (username.length > 64 || password.length > 128) {
+      return res.status(400).json({ error: "Username or password exceeds maximum allowed length" });
+    }
     
     const cleanUsername = username.toLowerCase().replace(/[^a-z0-9]/g, '');
     if (!cleanUsername) return res.status(400).json({ error: "Username must contain alphanumeric characters" });
@@ -141,9 +178,15 @@ export function createApp() {
     }
   });
 
-  app.post("/api/auth/login", async (req, res) => {
-    const { username, password } = req.body;
-    if (!username || !password) return res.status(400).json({ error: "Username and password required" });
+  app.post("/api/auth/login", authRateLimit, async (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    const { username, password } = req.body ?? {};
+    if (typeof username !== "string" || typeof password !== "string" || !username.trim() || !password) {
+      return res.status(400).json({ error: "Username and password required" });
+    }
+    if (username.length > 64 || password.length > 128) {
+      return res.status(400).json({ error: "Invalid username or password" });
+    }
     
     const cleanUsername = username.toLowerCase().replace(/[^a-z0-9]/g, '');
 
@@ -172,16 +215,22 @@ export function createApp() {
     const { id } = req.params;
     const TMDB_API_KEY = process.env.TMDB_API_KEY;
     if (!TMDB_API_KEY) {
+      res.setHeader("Cache-Control", "no-store");
       return res.json([]);
     }
     const { mediaType, tmdbId } = parseMediaId(id);
-    if (!tmdbId) {
+    if (!tmdbId || !/^\d+$/.test(tmdbId)) {
+      res.setHeader("Cache-Control", "no-store");
       return res.json([]);
     }
     try {
       const resp = await fetch(`https://api.themoviedb.org/3/${mediaType}/${encodeURIComponent(tmdbId)}/reviews?api_key=${TMDB_API_KEY}&language=en-US&page=1`);
-      if (!resp.ok) return res.json([]);
+      if (!resp.ok) {
+        res.setHeader("Cache-Control", "no-store");
+        return res.json([]);
+      }
       const data = await resp.json();
+      res.setHeader("Cache-Control", PUBLIC_TMDB_CACHE_CONTROL);
       if (data.results && Array.isArray(data.results) && data.results.length > 0) {
         const validReviews = data.results.filter(
           (r: any) => typeof r?.content === "string" && r.content.trim().length > 0
@@ -204,6 +253,7 @@ export function createApp() {
       res.json([]);
     } catch (e) {
       console.error("Error fetching reviews", e);
+      res.setHeader("Cache-Control", "no-store");
       res.json([]);
     }
   });
@@ -213,6 +263,7 @@ export function createApp() {
     try {
       const movieRow = (await db.execute(sql`SELECT trailer_key FROM movies WHERE id = ${id}`)).rows?.[0] as any;
       if (movieRow && movieRow.trailer_key) {
+        res.setHeader("Cache-Control", PUBLIC_TMDB_CACHE_CONTROL);
         return res.json({ trailer_key: movieRow.trailer_key });
       }
 
@@ -221,12 +272,15 @@ export function createApp() {
         try {
           await db.update(movies).set({ trailerKey }).where(eq(movies.id, id));
         } catch (_) {}
+        res.setHeader("Cache-Control", PUBLIC_TMDB_CACHE_CONTROL);
         return res.json({ trailer_key: trailerKey });
       }
 
+      res.setHeader("Cache-Control", "public, s-maxage=600, stale-while-revalidate=3600");
       res.json({ trailer_key: null });
     } catch (error) {
       console.error("Get trailer error", error);
+      res.setHeader("Cache-Control", "no-store");
       res.status(500).json({ error: "Internal server error" });
     }
   });
@@ -235,9 +289,11 @@ export function createApp() {
     const { id } = req.params;
     try {
       const data = await fetchMovieCredits(id);
+      res.setHeader("Cache-Control", PUBLIC_TMDB_CACHE_CONTROL);
       res.json(data);
     } catch (error) {
       console.error("Get credits error", error);
+      res.setHeader("Cache-Control", "no-store");
       res.json({ cast: [] });
     }
   });
@@ -260,11 +316,12 @@ export function createApp() {
 
     try {
       const data = await fetchMovieWatchProviders(id, region);
-      res.setHeader("Cache-Control", "public, max-age=3600");
+      res.setHeader("Cache-Control", PUBLIC_TMDB_CACHE_CONTROL);
       res.setHeader("Vary", "x-vercel-ip-country");
       res.json(data);
     } catch (error) {
       console.error("Get watch providers error", error);
+      res.setHeader("Cache-Control", "no-store");
       res.json({
         region,
         isFallback: false,
@@ -287,14 +344,17 @@ export function createApp() {
         }
       }
       if (movieRow) {
+        res.setHeader("Cache-Control", PUBLIC_TMDB_CACHE_CONTROL);
         return res.json({
           ...movieRow,
           media_type: movieRow.media_type === 'tv' || String(movieRow.id).startsWith('tv-') ? 'tv' : 'movie',
         });
       }
+      res.setHeader("Cache-Control", "no-store");
       res.status(404).json({ error: "Title not found" });
     } catch (error) {
       console.error("Get movie error", error);
+      res.setHeader("Cache-Control", "no-store");
       res.status(500).json({ error: "Internal server error" });
     }
   });
@@ -611,8 +671,11 @@ export function createApp() {
     }
 
     const normalizedMovieId = String(movieId).trim();
-    if (!normalizedMovieId) {
-      return res.status(400).json({ error: "movieId and action are required" });
+    if (!normalizedMovieId || normalizedMovieId.length > 64) {
+      return res.status(400).json({ error: "Invalid movieId" });
+    }
+    if (typeof action !== "string" || !ALLOWED_SWIPE_ACTIONS.has(action)) {
+      return res.status(400).json({ error: "Invalid swipe action" });
     }
 
     // Sentiment only applies to Watched; any other action resets it. If not provided, keep existing Watched sentiment.
@@ -691,8 +754,11 @@ export function createApp() {
 
   app.put("/api/swipe/:movieId", requireAuth, async (req, res) => {
     const { movieId } = req.params;
-    let { action, sentiment } = req.body;
+    let { action, sentiment } = req.body ?? {};
     if (action === 'Not Watched') action = 'Pass';
+    if (typeof action !== "string" || !ALLOWED_SWIPE_ACTIONS.has(action)) {
+      return res.status(400).json({ error: "Invalid swipe action" });
+    }
     const userId = (req as AuthRequest).user!.uid;
     try {
       const parsedSentiment = parseSentimentInput(sentiment);
@@ -872,9 +938,25 @@ export function createApp() {
     }
   });
 
-  app.put("/api/profile", requireAuth, async (req, res) => {
+  const isValidAvatarUrl = (val: string): boolean => {
+    if (!val) return true;
+    if (/^https?:\/\/\S+$/i.test(val)) {
+      return val.length <= 2048;
+    }
+    if (/^data:image\/(png|jpe?g|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(val)) {
+      return val.length <= 4_000_000;
+    }
+    return false;
+  };
+
+  const handleUpdateProfile = async (req: express.Request, res: express.Response) => {
     const userId = (req as AuthRequest).user!.uid;
-    const { name, username, bio, avatar_url } = req.body;
+    const body = req.body;
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return res.status(400).json({ error: "Invalid request payload." });
+    }
+    const { name, username, bio, avatar_url, isPublic } = body;
+
     try {
       const updatePayload: {
         name?: string;
@@ -882,14 +964,55 @@ export function createApp() {
         avatarUrl?: string;
         username?: string | null;
         isPublic?: boolean;
-      } = {
-        name,
-        bio,
-        avatarUrl: avatar_url,
-      };
+      } = {};
+
+      if (name !== undefined) {
+        if (typeof name !== "string") {
+          return res.status(400).json({ error: "Name must be a string." });
+        }
+        const trimmedName = name.trim();
+        if (trimmedName.length > 80) {
+          return res.status(400).json({ error: "Name must be 80 characters or fewer." });
+        }
+        updatePayload.name = trimmedName;
+      }
+
+      if (bio !== undefined) {
+        if (bio !== null && typeof bio !== "string") {
+          return res.status(400).json({ error: "Bio must be a string." });
+        }
+        const trimmedBio = typeof bio === "string" ? bio.trim() : "";
+        if (trimmedBio.length > 500) {
+          return res.status(400).json({ error: "Bio must be 500 characters or fewer." });
+        }
+        updatePayload.bio = trimmedBio;
+      }
+
+      if (avatar_url !== undefined) {
+        if (avatar_url !== null && typeof avatar_url !== "string") {
+          return res.status(400).json({ error: "Avatar URL must be a string." });
+        }
+        const cleanedAvatar = typeof avatar_url === "string" ? avatar_url.trim() : "";
+        if (!isValidAvatarUrl(cleanedAvatar)) {
+          return res.status(400).json({
+            error: "Avatar must be an http(s) image URL or a PNG/JPEG/WebP/GIF upload under 3MB.",
+          });
+        }
+        updatePayload.avatarUrl = cleanedAvatar;
+      }
+
+      if (isPublic !== undefined) {
+        if (typeof isPublic !== "boolean") {
+          return res.status(400).json({ error: "isPublic must be a boolean." });
+        }
+        updatePayload.isPublic = isPublic;
+      }
 
       let normalizedUsername: string | null | undefined = undefined;
       if (username !== undefined) {
+        if (username !== null && typeof username !== "string") {
+          return res.status(400).json({ error: "Username must be a string." });
+        }
         const cleaned =
           typeof username === "string" ? username.trim().replace(/^@+/, "") : "";
         if (!cleaned) {
@@ -916,6 +1039,10 @@ export function createApp() {
         }
       }
 
+      if (Object.keys(updatePayload).length === 0) {
+        return res.status(400).json({ error: "No valid profile fields provided." });
+      }
+
       await db.update(users).set(updatePayload).where(eq(users.id, userId));
       return res.json({
         success: true,
@@ -925,17 +1052,21 @@ export function createApp() {
               ...(normalizedUsername === null ? { isPublic: false } : {}),
             }
           : {}),
+        ...(updatePayload.isPublic !== undefined ? { isPublic: updatePayload.isPublic } : {}),
       });
     } catch (error: any) {
       if (error?.code === "23505") {
         return res.status(409).json({ error: "That username is already taken." });
       }
-      console.error("Put profile error", error);
+      console.error("Update profile error", error);
       return res.status(500).json({ error: "Internal server error" });
     }
-  });
+  };
 
-  app.patch("/api/profile/privacy", requireAuth, async (req, res) => {
+  app.put("/api/profile", requireAuth, profileUpdateRateLimit, handleUpdateProfile);
+  app.patch("/api/profile", requireAuth, profileUpdateRateLimit, handleUpdateProfile);
+
+  app.patch("/api/profile/privacy", requireAuth, profileUpdateRateLimit, async (req, res) => {
     const userId = (req as AuthRequest).user!.uid;
     const { isPublic } = req.body ?? {};
     if (typeof isPublic !== "boolean") {
@@ -1112,13 +1243,17 @@ export function createApp() {
   };
 
   const WATCHIT_MOVIES_MARKER_RE = /\n?<!--WATCHIT_MOVIES:([\s\S]*?)-->\s*/gi;
+  const FENCED_MOVIES_JSON_TAG_RE = /```(?:json|xml|html)?\s*<movies_json>[\s\S]*?<\/movies_json>\s*```/gi;
   const MOVIES_JSON_TAG_RE = /<movies_json>([\s\S]*?)<\/movies_json>/gi;
+  const FENCED_MALFORMED_MOVIES_TAG_RE = /```(?:json|xml|html)?\s*<\/?movies_json[\s\S]*$/i;
   const MALFORMED_MOVIES_TAG_RE = /<\/?movies_json[\s\S]*$/i;
 
   const stripHiddenChatMarkers = (text: string): string =>
     (text || "")
       .replace(WATCHIT_MOVIES_MARKER_RE, "")
+      .replace(FENCED_MOVIES_JSON_TAG_RE, "")
       .replace(MOVIES_JSON_TAG_RE, "")
+      .replace(FENCED_MALFORMED_MOVIES_TAG_RE, "")
       .replace(MALFORMED_MOVIES_TAG_RE, "")
       .trim();
 
@@ -1211,30 +1346,73 @@ export function createApp() {
       } catch (_) {}
     }
 
+    const pushParsedItems = (rawBody: string) => {
+      const cleanedBody = (rawBody || "")
+        .trim()
+        .replace(/^```(?:json)?\s*/i, "")
+        .replace(/\s*```$/i, "")
+        .trim();
+      if (!cleanedBody) return;
+
+      const tryParse = (candidate: string): unknown | null => {
+        try {
+          return JSON.parse(candidate);
+        } catch {
+          // Tolerate trailing commas occasionally emitted by smaller LLMs
+          try {
+            return JSON.parse(candidate.replace(/,\s*([\]}])/g, "$1"));
+          } catch {
+            return null;
+          }
+        }
+      };
+
+      let parsed = tryParse(cleanedBody);
+      if (parsed === null) {
+        const bracketMatch = cleanedBody.match(/\[[\s\S]*\]/);
+        if (bracketMatch) {
+          parsed = tryParse(bracketMatch[0]);
+        }
+      }
+      if (!parsed) return;
+
+      const list = Array.isArray(parsed)
+        ? parsed
+        : Array.isArray((parsed as any).movies)
+        ? (parsed as any).movies
+        : Array.isArray((parsed as any).recommendations)
+        ? (parsed as any).recommendations
+        : [];
+
+      for (const item of list) {
+        if (item && typeof item.title === "string" && item.title.trim()) {
+          const yr =
+            typeof item.year === "number"
+              ? item.year
+              : typeof item.year === "string"
+              ? parseInt(item.year, 10)
+              : undefined;
+          refs.push({
+            title: item.title.trim(),
+            ...(yr && Number.isInteger(yr) ? { year: yr } : {}),
+            type: parseRefType(item.type ?? item.media_type),
+          });
+        }
+      }
+    };
+
     let match: RegExpExecArray | null;
     const tagRe = new RegExp(MOVIES_JSON_TAG_RE.source, "gi");
     while ((match = tagRe.exec(text)) !== null) {
-      const jsonBody = (match[1] || "").trim();
-      if (!jsonBody) continue;
-      try {
-        const parsed = JSON.parse(jsonBody);
-        const list = Array.isArray(parsed) ? parsed : [];
-        for (const item of list) {
-          if (item && typeof item.title === "string" && item.title.trim()) {
-            const yr =
-              typeof item.year === "number"
-                ? item.year
-                : typeof item.year === "string"
-                ? parseInt(item.year, 10)
-                : undefined;
-            refs.push({
-              title: item.title.trim(),
-              ...(yr && Number.isInteger(yr) ? { year: yr } : {}),
-              type: parseRefType(item.type ?? item.media_type),
-            });
-          }
-        }
-      } catch (_) {}
+      pushParsedItems(match[1] || "");
+    }
+
+    // Fallback: handle unclosed <movies_json>[...] tail if closing tag was omitted
+    if (refs.length === 0) {
+      const unclosedMatch = text.match(/<movies_json>([\s\S]*)$/i);
+      if (unclosedMatch && unclosedMatch[1]) {
+        pushParsedItems(unclosedMatch[1]);
+      }
     }
 
     return {
@@ -1470,9 +1648,8 @@ export function createApp() {
       return res.json({ success: true, message: "Chat deleted successfully" });
     } catch (error: any) {
       console.error("[DELETE /api/chat/:chatId] Error deleting chat session:", error);
-      return res.status(500).json({ 
+      return res.status(500).json({
         error: "Internal server error: Failed to delete chat session",
-        details: error?.message || String(error)
       });
     }
   };
@@ -1860,9 +2037,18 @@ export function createApp() {
     };
   };
 
-  app.post("/api/rooms", requireAuth, async (req, res) => {
+  app.post("/api/rooms", requireAuth, roomCreateRateLimit, async (req, res) => {
     const userId = (req as AuthRequest).user!.uid;
     const body = req.body ?? {};
+    if (typeof body !== "object" || Array.isArray(body)) {
+      return res.status(400).json({ error: "Invalid request payload." });
+    }
+    if (body.mediaType !== undefined && body.mediaType !== "movie" && body.mediaType !== "tv") {
+      return res.status(400).json({ error: "mediaType must be 'movie' or 'tv'." });
+    }
+    if (body.genres !== undefined && (!Array.isArray(body.genres) || body.genres.length > 20)) {
+      return res.status(400).json({ error: "genres must be an array of up to 20 genre IDs." });
+    }
     const mediaType: MediaType = body.mediaType === "tv" ? "tv" : "movie";
     const genreMap = mediaType === "tv" ? TV_GENRES : GENRES;
 
@@ -1887,12 +2073,17 @@ export function createApp() {
       ? (normalizedEra as DiscoverDecade)
       : undefined;
 
+    const hasMinRatingInput =
+      body.minRating !== undefined && body.minRating !== null && body.minRating !== "";
     const parsedMinRating =
       typeof body.minRating === "number"
         ? body.minRating
         : typeof body.minRating === "string"
         ? parseFloat(body.minRating)
         : NaN;
+    if (hasMinRatingInput && (!Number.isFinite(parsedMinRating) || parsedMinRating < 0 || parsedMinRating > 10)) {
+      return res.status(400).json({ error: "minRating must be a number between 0 and 10." });
+    }
     const minRating =
       Number.isFinite(parsedMinRating) && parsedMinRating > 0 && parsedMinRating <= 10
         ? parsedMinRating

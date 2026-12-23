@@ -1,18 +1,11 @@
 import { motion, AnimatePresence, LayoutGroup, useReducedMotion } from "motion/react";
 import { MessageSquare, User, Search, Menu, Plus } from "lucide-react";
-import { useState, useEffect, useCallback, ReactNode } from "react";
+import { useState, useEffect, useCallback, lazy, Suspense, ReactNode } from "react";
 import { auth } from "./lib/firebase.ts";
 import { onAuthStateChanged } from "firebase/auth";
 import SwipeView from "./components/SwipeView";
-import ChatView from "./components/ChatView";
-import ProfileView from "./components/ProfileView";
-import MovieListView from "./components/MovieListView";
-import QuickSearchModal from "./components/QuickSearchModal";
-import MovieNightModal from "./components/MovieNightModal";
-import MovieNightView from "./components/MovieNightView";
 import MovieNightIcon from "./components/MovieNightIcon";
 import LoginView from "./components/LoginView";
-import PublicProfileView from "./components/PublicProfileView";
 import SplashAnimation from "./components/SplashAnimation";
 import LogoAnimation from "./components/LogoAnimation";
 import { usePageMeta } from "./hooks/usePageMeta";
@@ -22,6 +15,40 @@ import {
   sanitizeRoomCode,
   type RoomStatePayload,
 } from "./lib/movieNight";
+
+const ChatView = lazy(() => import("./components/ChatView"));
+const ProfileView = lazy(() => import("./components/ProfileView"));
+const MovieListView = lazy(() => import("./components/MovieListView"));
+const QuickSearchModal = lazy(() => import("./components/QuickSearchModal"));
+const MovieNightModal = lazy(() => import("./components/MovieNightModal"));
+const MovieNightView = lazy(() => import("./components/MovieNightView"));
+const PublicProfileView = lazy(() => import("./components/PublicProfileView"));
+
+function ViewFallback({ fullScreen = false }: { fullScreen?: boolean }) {
+  return (
+    <div
+      role="status"
+      aria-label="Loading view"
+      className={`${
+        fullScreen ? "min-h-screen" : "min-h-[60vh]"
+      } w-full bg-[#0c0b0b] flex items-center justify-center`}
+    >
+      <div className="w-6 h-6 rounded-full border-2 border-white/15 border-t-white/75 animate-spin" />
+    </div>
+  );
+}
+
+function ModalFallback() {
+  return (
+    <div
+      role="status"
+      aria-label="Loading dialog"
+      className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center"
+    >
+      <div className="w-6 h-6 rounded-full border-2 border-white/15 border-t-white/75 animate-spin" />
+    </div>
+  );
+}
 
 type Tab = "chat" | "swipe" | "profile" | "movies";
 
@@ -155,12 +182,14 @@ export default function App() {
 
   if (publicUsername) {
     return (
-      <PublicProfileView
-        username={publicUsername}
-        isAuthenticated={isAuthenticated}
-        isAuthLoading={isAuthLoading}
-        onNavigateHome={handleNavigateHome}
-      />
+      <Suspense fallback={<ViewFallback fullScreen />}>
+        <PublicProfileView
+          username={publicUsername}
+          isAuthenticated={isAuthenticated}
+          isAuthLoading={isAuthLoading}
+          onNavigateHome={handleNavigateHome}
+        />
+      </Suspense>
     );
   }
 
@@ -172,12 +201,14 @@ export default function App() {
       return <RoomLoginGate code={activeRoomCode} />;
     }
     return (
-      <MovieNightView
-        key={activeRoomCode}
-        code={activeRoomCode}
-        initialState={preloadedRoomState}
-        onLeave={handleNavigateHome}
-      />
+      <Suspense fallback={<ViewFallback fullScreen />}>
+        <MovieNightView
+          key={activeRoomCode}
+          code={activeRoomCode}
+          initialState={preloadedRoomState}
+          onLeave={handleNavigateHome}
+        />
+      </Suspense>
     );
   }
 
@@ -237,7 +268,19 @@ function MainAppShell({
   });
   const [isChatSidebarOpen, setIsChatSidebarOpen] = useState(false);
   const [isQuickSearchOpen, setIsQuickSearchOpen] = useState(false);
+  const [hasOpenedQuickSearch, setHasOpenedQuickSearch] = useState(false);
   const [isMovieNightModalOpen, setIsMovieNightModalOpen] = useState(false);
+  const [hasOpenedMovieNight, setHasOpenedMovieNight] = useState(false);
+
+  const openQuickSearch = useCallback(() => {
+    setHasOpenedQuickSearch(true);
+    setIsQuickSearchOpen(true);
+  }, []);
+
+  const openMovieNightModal = useCallback(() => {
+    setHasOpenedMovieNight(true);
+    setIsMovieNightModalOpen(true);
+  }, []);
 
   // Global Quick Search shortcut: Ctrl+K / Cmd+K
   useEffect(() => {
@@ -245,6 +288,7 @@ function MainAppShell({
     const handleGlobalKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === "k") {
         e.preventDefault();
+        setHasOpenedQuickSearch(true);
         setIsQuickSearchOpen((prev) => !prev);
       }
     };
@@ -362,26 +406,43 @@ function MainAppShell({
     if (isAuthLoading) return null;
     if (!isAuthenticated) return <LoginView pendingRoomCode={pendingRoomCode} />;
     switch (activeTab) {
-      case "chat": return <ChatView onSidebarToggle={setIsChatSidebarOpen} />;
-      case "swipe": return <SwipeView onColorExtracted={setAccentColor} isSearchOpen={isQuickSearchOpen || isMovieNightModalOpen} />;
-      case "profile": return (
-        <ProfileView 
-          isActive={activeTab === 'profile'}
-          onViewList={(type) => navigateToTab("movies", type)} 
-        />
-      );
-      case "movies": return (
-        <MovieListView 
-          listType={movieListType} 
-          onBack={() => {
-            if (window.history.state?.tab === 'movies') {
-              window.history.back();
-            } else {
-              navigateToTab("profile");
-            }
-          }} 
-        />
-      );
+      case "chat":
+        return (
+          <Suspense fallback={<ViewFallback />}>
+            <ChatView onSidebarToggle={setIsChatSidebarOpen} />
+          </Suspense>
+        );
+      case "swipe":
+        return (
+          <SwipeView
+            onColorExtracted={setAccentColor}
+            isSearchOpen={isQuickSearchOpen || isMovieNightModalOpen}
+          />
+        );
+      case "profile":
+        return (
+          <Suspense fallback={<ViewFallback />}>
+            <ProfileView
+              isActive={activeTab === 'profile'}
+              onViewList={(type) => navigateToTab("movies", type)}
+            />
+          </Suspense>
+        );
+      case "movies":
+        return (
+          <Suspense fallback={<ViewFallback />}>
+            <MovieListView
+              listType={movieListType}
+              onBack={() => {
+                if (window.history.state?.tab === 'movies') {
+                  window.history.back();
+                } else {
+                  navigateToTab("profile");
+                }
+              }}
+            />
+          </Suspense>
+        );
     }
   };
 
@@ -443,7 +504,7 @@ function MainAppShell({
           {activeTab === 'swipe' && (
             <button
               type="button"
-              onClick={() => setIsMovieNightModalOpen(true)}
+              onClick={openMovieNightModal}
               aria-label="Start or join Movie Night"
               title="Movie Night"
               className="pointer-events-auto px-2.5 sm:px-3.5 py-1.5 rounded-full bg-white/[0.05] hover:bg-white/10 border border-white/10 hover:border-white/20 text-white/85 hover:text-white inline-flex items-center justify-center gap-1.5 text-[11px] sm:text-xs font-medium whitespace-nowrap shrink-0 transition-all cursor-pointer active:scale-95 focus-visible:outline-2 focus-visible:outline-white/70 focus-visible:outline-offset-2"
@@ -461,7 +522,7 @@ function MainAppShell({
         <div className="flex items-center justify-end min-w-0">
           <button
             type="button"
-            onClick={() => setIsQuickSearchOpen(true)}
+            onClick={openQuickSearch}
             aria-label="Quick search movies and TV shows"
             aria-keyshortcuts="Control+K Meta+K"
             title="Search movies & TV"
@@ -531,15 +592,23 @@ function MainAppShell({
           </nav>
         </LayoutGroup>
       </div>
-      <QuickSearchModal
-        isOpen={isQuickSearchOpen}
-        onClose={() => setIsQuickSearchOpen(false)}
-      />
-      <MovieNightModal
-        isOpen={isMovieNightModalOpen}
-        onClose={() => setIsMovieNightModalOpen(false)}
-        onRoomEntered={onEnterRoom}
-      />
+      {hasOpenedQuickSearch && (
+        <Suspense fallback={isQuickSearchOpen ? <ModalFallback /> : null}>
+          <QuickSearchModal
+            isOpen={isQuickSearchOpen}
+            onClose={() => setIsQuickSearchOpen(false)}
+          />
+        </Suspense>
+      )}
+      {hasOpenedMovieNight && (
+        <Suspense fallback={isMovieNightModalOpen ? <ModalFallback /> : null}>
+          <MovieNightModal
+            isOpen={isMovieNightModalOpen}
+            onClose={() => setIsMovieNightModalOpen(false)}
+            onRoomEntered={onEnterRoom}
+          />
+        </Suspense>
+      )}
     </div>
     </>
   );

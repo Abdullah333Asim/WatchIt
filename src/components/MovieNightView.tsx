@@ -136,6 +136,8 @@ function ParticipantAvatar({
         src={participant.avatarUrl}
         alt={participant.name}
         title={participant.name}
+        loading="lazy"
+        decoding="async"
         referrerPolicy="no-referrer"
         onError={() => setImgFailed(true)}
         className={`w-7 h-7 rounded-full object-cover bg-[#201f1f] ring-2 ${ringClass} shrink-0`}
@@ -1393,6 +1395,7 @@ export default function MovieNightView({
                       <img
                         src={getMobilePosterUrl(selectedMovie.poster_url)}
                         alt={`Poster for ${selectedMovie.title}`}
+                        loading="lazy"
                         decoding="async"
                         referrerPolicy="no-referrer"
                         className="w-full h-full object-cover"
@@ -1827,6 +1830,7 @@ const RoomSwipeCard = memo(function RoomSwipeCard({
           <img
             src={posterSrc}
             draggable={false}
+            loading={isTop ? "eager" : "lazy"}
             decoding="async"
             fetchPriority={isTop ? "high" : "low"}
             referrerPolicy="no-referrer"

@@ -2,8 +2,10 @@ node_modules/
 build/
 dist/
 coverage/
+logs/
 .DS_Store
 *.log
 .env*
 !.env.example
+_tmp_*.ts
 __pycache__/

@@ -11,7 +11,9 @@ export const users = pgTable('users', {
   tasteDna: text('taste_dna'),
   password: text('password'),
   isPublic: boolean('is_public').notNull().default(false)
-});
+}, (table) => ({
+  nameIdx: index('users_name_idx').on(table.name)
+}));
 
 export const movies = pgTable('movies', {
   id: text('id').primaryKey(),
@@ -25,7 +27,9 @@ export const movies = pgTable('movies', {
   imdbId: text('imdb_id'),
   trailerKey: text('trailer_key'),
   mediaType: text('media_type').notNull().default('movie')
-});
+}, (table) => ({
+  mediaTypeIdx: index('movies_media_type_idx').on(table.mediaType)
+}));
 
 export const swipes = pgTable('swipes', {
   userId: text('user_id').notNull().references(() => users.id),
@@ -36,7 +40,9 @@ export const swipes = pgTable('swipes', {
 }, (table) => ({
   pk: primaryKey({ columns: [table.userId, table.movieId] }),
   userIdIdx: index('swipes_user_id_idx').on(table.userId),
-  userActionIdx: index('swipes_user_action_idx').on(table.userId, table.action)
+  userActionIdx: index('swipes_user_action_idx').on(table.userId, table.action),
+  userTimestampIdx: index('swipes_user_timestamp_idx').on(table.userId, table.timestamp),
+  userActionTimestampIdx: index('swipes_user_action_timestamp_idx').on(table.userId, table.action, table.timestamp)
 }));
 
 export const conversations = pgTable('conversations', {
@@ -45,7 +51,8 @@ export const conversations = pgTable('conversations', {
   title: text('title'),
   updatedAt: timestamp('updated_at').defaultNow()
 }, (table) => ({
-  userIdIdx: index('conversations_user_id_idx').on(table.userId)
+  userIdIdx: index('conversations_user_id_idx').on(table.userId),
+  userUpdatedIdx: index('conversations_user_updated_idx').on(table.userId, table.updatedAt)
 }));
 
 export const messages = pgTable('messages', {
@@ -55,7 +62,8 @@ export const messages = pgTable('messages', {
   content: text('content'),
   timestamp: timestamp('timestamp').defaultNow()
 }, (table) => ({
-  conversationIdIdx: index('messages_conversation_id_idx').on(table.conversationId)
+  conversationIdIdx: index('messages_conversation_id_idx').on(table.conversationId),
+  conversationTimestampIdx: index('messages_conversation_timestamp_idx').on(table.conversationId, table.timestamp)
 }));
 
 export const movieNightRooms = pgTable('movie_night_rooms', {
@@ -79,7 +87,8 @@ export const roomParticipants = pgTable('room_participants', {
 }, (table) => ({
   pk: primaryKey({ columns: [table.roomId, table.userId] }),
   roomIdIdx: index('room_participants_room_id_idx').on(table.roomId),
-  userIdIdx: index('room_participants_user_id_idx').on(table.userId)
+  userIdIdx: index('room_participants_user_id_idx').on(table.userId),
+  roomJoinedIdx: index('room_participants_room_joined_idx').on(table.roomId, table.joinedAt)
 }));
 
 export const roomVotes = pgTable('room_votes', {

@@ -64,6 +64,40 @@ export default defineConfig(() => {
         },
       }),
     ],
+    build: {
+      rollupOptions: {
+        output: {
+          manualChunks(id) {
+            if (!id.includes('node_modules')) return;
+            const normalized = id.replace(/\\/g, '/');
+            if (
+              normalized.includes('/node_modules/react/') ||
+              normalized.includes('/node_modules/react-dom/') ||
+              normalized.includes('/node_modules/scheduler/')
+            ) {
+              return 'vendor-react';
+            }
+            if (
+              normalized.includes('/node_modules/framer-motion/') ||
+              normalized.includes('/node_modules/motion/') ||
+              normalized.includes('/node_modules/motion-dom/') ||
+              normalized.includes('/node_modules/motion-utils/')
+            ) {
+              return 'vendor-motion';
+            }
+            if (
+              normalized.includes('/node_modules/firebase/') ||
+              normalized.includes('/node_modules/@firebase/')
+            ) {
+              return 'vendor-firebase';
+            }
+            if (normalized.includes('/node_modules/lucide-react/')) {
+              return 'vendor-lucide';
+            }
+          },
+        },
+      },
+    },
     resolve: {
       alias: {
         '@': path.resolve(__dirname, '.'),

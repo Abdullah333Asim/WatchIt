@@ -1,5 +1,31 @@
 import { auth } from './firebase.ts';
 
+const GET_503_RETRY_DELAYS_MS = [700, 1400] as const;
+
+function createAbortError(signal?: AbortSignal | null): unknown {
+  if (signal?.reason !== undefined) {
+    return signal.reason;
+  }
+  return new DOMException("The operation was aborted.", "AbortError");
+}
+
+function sleepWithSignal(ms: number, signal?: AbortSignal | null): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(createAbortError(signal));
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(createAbortError(signal));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 export async function fetchWithUser(url: string, options: RequestInit = {}) {
   let token = localStorage.getItem("guest_token") || "";
   if (auth.currentUser) {
@@ -15,7 +41,26 @@ export async function fetchWithUser(url: string, options: RequestInit = {}) {
     ...(token ? { "Authorization": `Bearer ${token}` } : {})
   };
 
-  const response = await fetch(url, { ...options, headers });
+  const isIdempotentGet = !options.method || options.method.toUpperCase() === "GET";
+  const maxRetries = isIdempotentGet ? GET_503_RETRY_DELAYS_MS.length : 0;
+
+  let response: Response;
+  let attempt = 0;
+
+  while (true) {
+    response = await fetch(url, { ...options, headers });
+
+    if (response.status === 503 && attempt < maxRetries && !options.signal?.aborted) {
+      // Release the unused 503 response stream before retrying
+      response.body?.cancel?.().catch(() => {});
+      const delayMs = GET_503_RETRY_DELAYS_MS[attempt];
+      attempt += 1;
+      await sleepWithSignal(delayMs, options.signal);
+      continue;
+    }
+
+    break;
+  }
 
   // Global Auth Interceptor: Handle expired or invalid tokens (401 Unauthorized / 403 Forbidden)
   if (response.status === 401 || response.status === 403) {

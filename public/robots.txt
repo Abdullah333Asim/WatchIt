@@ -1,4 +1,4 @@
 User-agent: *
 Allow: /
 
-Sitemap: https://watchit.up.railway.app/sitemap.xml
+Sitemap: https://watch-it-rn.vercel.app/sitemap.xml
