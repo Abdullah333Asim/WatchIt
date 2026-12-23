@@ -1,7 +1,13 @@
 import { useState, useEffect, useRef } from "react";
 import { motion, AnimatePresence } from "motion/react";
 
-export default function LogoAnimation({ trigger }: { trigger: number }) {
+export default function LogoAnimation({
+  trigger,
+  className = "text-[23px]",
+}: {
+  trigger: number;
+  className?: string;
+}) {
   const [isAnim, setIsAnim] = useState(true);
   const firstRender = useRef(true);
 
@@ -21,7 +27,10 @@ export default function LogoAnimation({ trigger }: { trigger: number }) {
   }, [trigger]);
 
   return (
-    <motion.div layout className="flex items-baseline font-display font-bold text-[23px] tracking-tighter text-white drop-shadow-lg">
+    <motion.div
+      layout
+      className={`flex items-baseline font-display font-bold tracking-tighter text-white drop-shadow-lg ${className}`}
+    >
       <motion.span layout>W</motion.span>
       
       <div className="relative flex items-baseline">

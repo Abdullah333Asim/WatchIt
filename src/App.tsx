@@ -8,11 +8,20 @@ import ChatView from "./components/ChatView";
 import ProfileView from "./components/ProfileView";
 import MovieListView from "./components/MovieListView";
 import QuickSearchModal from "./components/QuickSearchModal";
+import MovieNightModal from "./components/MovieNightModal";
+import MovieNightView from "./components/MovieNightView";
+import MovieNightIcon from "./components/MovieNightIcon";
 import LoginView from "./components/LoginView";
 import PublicProfileView from "./components/PublicProfileView";
 import SplashAnimation from "./components/SplashAnimation";
 import LogoAnimation from "./components/LogoAnimation";
 import { usePageMeta } from "./hooks/usePageMeta";
+import {
+  PENDING_ROOM_STORAGE_KEY,
+  parseRoomCodeFromPath,
+  sanitizeRoomCode,
+  type RoomStatePayload,
+} from "./lib/movieNight";
 
 type Tab = "chat" | "swipe" | "profile" | "movies";
 
@@ -40,7 +49,15 @@ export default function App() {
   const [publicUsername, setPublicUsername] = useState<string | null>(() =>
     parsePublicProfileUsername(window.location.pathname)
   );
-  const [showSplash, setShowSplash] = useState(() => !parsePublicProfileUsername(window.location.pathname));
+  const [activeRoomCode, setActiveRoomCode] = useState<string | null>(() =>
+    parseRoomCodeFromPath(window.location.pathname)
+  );
+  const [preloadedRoomState, setPreloadedRoomState] = useState<RoomStatePayload | null>(null);
+  const [showSplash, setShowSplash] = useState(
+    () =>
+      !parsePublicProfileUsername(window.location.pathname) &&
+      !parseRoomCodeFromPath(window.location.pathname)
+  );
   const [isAuthenticated, setIsAuthenticated] = useState<boolean>(false);
   const [isAuthLoading, setIsAuthLoading] = useState(true);
 
@@ -59,23 +76,80 @@ export default function App() {
     return unsub;
   }, []);
 
+  // Persist pending room invite code for logged-out visitors and auto-redirect after sign-in
   useEffect(() => {
-    const syncPublicRoute = () => {
-      const next = parsePublicProfileUsername(window.location.pathname);
-      setPublicUsername(next);
-      if (next) {
+    if (isAuthLoading) return;
+
+    if (!isAuthenticated) {
+      if (activeRoomCode) {
+        try {
+          sessionStorage.setItem(PENDING_ROOM_STORAGE_KEY, activeRoomCode);
+        } catch {}
+      }
+      return;
+    }
+
+    let pendingCode: string | null = null;
+    try {
+      const stored = sessionStorage.getItem(PENDING_ROOM_STORAGE_KEY);
+      if (stored) {
+        pendingCode = sanitizeRoomCode(stored) || null;
+        sessionStorage.removeItem(PENDING_ROOM_STORAGE_KEY);
+      }
+    } catch {}
+
+    const targetCode = activeRoomCode || pendingCode;
+    if (targetCode) {
+      setShowSplash(false);
+      setPublicUsername(null);
+      setActiveRoomCode(targetCode);
+      const targetPath = `/room/${targetCode}`;
+      if (window.location.pathname.toUpperCase() !== targetPath.toUpperCase()) {
+        window.history.replaceState({ roomCode: targetCode }, "", targetPath);
+      }
+    }
+  }, [isAuthenticated, isAuthLoading, activeRoomCode]);
+
+  useEffect(() => {
+    const syncTopLevelRoute = () => {
+      const nextPublic = parsePublicProfileUsername(window.location.pathname);
+      const nextRoom = parseRoomCodeFromPath(window.location.pathname);
+      setPublicUsername(nextPublic);
+      setActiveRoomCode(nextRoom);
+      if (!nextRoom) {
+        setPreloadedRoomState(null);
+      }
+      if (nextPublic || nextRoom) {
         setShowSplash(false);
       }
     };
-    window.addEventListener("popstate", syncPublicRoute);
-    return () => window.removeEventListener("popstate", syncPublicRoute);
+    window.addEventListener("popstate", syncTopLevelRoute);
+    return () => window.removeEventListener("popstate", syncTopLevelRoute);
   }, []);
 
   const handleNavigateHome = useCallback(() => {
     setShowSplash(false);
     setPublicUsername(null);
+    setActiveRoomCode(null);
+    setPreloadedRoomState(null);
+    try {
+      sessionStorage.removeItem(PENDING_ROOM_STORAGE_KEY);
+    } catch {}
     if (window.location.pathname !== "/") {
       window.history.pushState({ tab: "swipe" }, "", "/");
+    }
+  }, []);
+
+  const handleEnterRoom = useCallback((code: string, initialState: RoomStatePayload) => {
+    const cleaned = sanitizeRoomCode(code);
+    if (!cleaned) return;
+    setShowSplash(false);
+    setPublicUsername(null);
+    setPreloadedRoomState(initialState);
+    setActiveRoomCode(cleaned);
+    const targetPath = `/room/${cleaned}`;
+    if (window.location.pathname.toUpperCase() !== targetPath.toUpperCase()) {
+      window.history.pushState({ roomCode: cleaned }, "", targetPath);
     }
   }, []);
 
@@ -90,26 +164,65 @@ export default function App() {
     );
   }
 
+  if (activeRoomCode) {
+    if (isAuthLoading) {
+      return <div className="min-h-screen bg-[#0c0b0b]" />;
+    }
+    if (!isAuthenticated) {
+      return <RoomLoginGate code={activeRoomCode} />;
+    }
+    return (
+      <MovieNightView
+        key={activeRoomCode}
+        code={activeRoomCode}
+        initialState={preloadedRoomState}
+        onLeave={handleNavigateHome}
+      />
+    );
+  }
+
+  let pendingRoomForLogin: string | null = null;
+  if (!isAuthLoading && !isAuthenticated) {
+    try {
+      const stored = sessionStorage.getItem(PENDING_ROOM_STORAGE_KEY);
+      pendingRoomForLogin = stored ? sanitizeRoomCode(stored) || null : null;
+    } catch {}
+  }
+
   return (
     <MainAppShell
       isAuthenticated={isAuthenticated}
       isAuthLoading={isAuthLoading}
       showSplash={showSplash}
+      pendingRoomCode={pendingRoomForLogin}
       onSplashComplete={() => setShowSplash(false)}
+      onEnterRoom={handleEnterRoom}
     />
   );
+}
+
+function RoomLoginGate({ code }: { code: string }) {
+  usePageMeta(
+    "Movie Night | WatchIt",
+    "Sign in or create a guest account to join your WatchIt Movie Night room."
+  );
+  return <LoginView pendingRoomCode={code} />;
 }
 
 function MainAppShell({
   isAuthenticated,
   isAuthLoading,
   showSplash,
+  pendingRoomCode,
   onSplashComplete,
+  onEnterRoom,
 }: {
   isAuthenticated: boolean;
   isAuthLoading: boolean;
   showSplash: boolean;
+  pendingRoomCode: string | null;
   onSplashComplete: () => void;
+  onEnterRoom: (code: string, initialState: RoomStatePayload) => void;
 }) {
   const [activeTab, setActiveTab] = useState<Tab>(() => {
     const state = window.history.state as HistoryState | null;
@@ -124,6 +237,7 @@ function MainAppShell({
   });
   const [isChatSidebarOpen, setIsChatSidebarOpen] = useState(false);
   const [isQuickSearchOpen, setIsQuickSearchOpen] = useState(false);
+  const [isMovieNightModalOpen, setIsMovieNightModalOpen] = useState(false);
 
   // Global Quick Search shortcut: Ctrl+K / Cmd+K
   useEffect(() => {
@@ -246,10 +360,10 @@ function MainAppShell({
 
   const renderContent = () => {
     if (isAuthLoading) return null;
-    if (!isAuthenticated) return <LoginView />;
+    if (!isAuthenticated) return <LoginView pendingRoomCode={pendingRoomCode} />;
     switch (activeTab) {
       case "chat": return <ChatView onSidebarToggle={setIsChatSidebarOpen} />;
-      case "swipe": return <SwipeView onColorExtracted={setAccentColor} isSearchOpen={isQuickSearchOpen} />;
+      case "swipe": return <SwipeView onColorExtracted={setAccentColor} isSearchOpen={isQuickSearchOpen || isMovieNightModalOpen} />;
       case "profile": return (
         <ProfileView 
           isActive={activeTab === 'profile'}
@@ -276,14 +390,14 @@ function MainAppShell({
   }
 
   if (!isAuthenticated) {
-    return <LoginView />;
+    return <LoginView pendingRoomCode={pendingRoomCode} />;
   }
 
   return (
     <>
       {showSplash && <SplashAnimation onComplete={onSplashComplete} />}
       <div 
-        className="min-h-screen text-[#e5e2e1] font-sans selection:bg-white/10 overflow-x-hidden transition-colors duration-700 bg-[#0c0b0b]"
+        className="min-h-screen text-[#e5e2e1] font-sans selection:bg-white/10 overflow-x-clip transition-colors duration-700 bg-[#0c0b0b]"
       >
       {/* Unified subtle top-center ambient depth across all views */}
       <div 
@@ -297,9 +411,9 @@ function MainAppShell({
       {/* Balanced 3-Column Header: Left controls | Centered Wordmark | Right Search */}
       <header
         id="main-header"
-        className={`${activeTab === 'profile' ? 'absolute' : 'fixed'} top-[env(safe-area-inset-top)] w-full bg-transparent grid grid-cols-[1fr_auto_1fr] items-center px-4 sm:px-6 h-16 z-30 pointer-events-none transition-opacity duration-300 ${isChatSidebarOpen ? 'opacity-0' : 'opacity-100'}`}
+        className={`${activeTab === 'profile' ? 'absolute' : 'fixed'} top-[env(safe-area-inset-top)] w-full bg-transparent grid grid-cols-[1fr_auto_1fr] items-center gap-1.5 px-3 sm:px-6 h-16 z-30 pointer-events-none transition-opacity duration-300 ${isChatSidebarOpen ? 'opacity-0' : 'opacity-100'}`}
       >
-        <div className="flex items-center justify-start gap-2">
+        <div className="flex items-center justify-start gap-2 min-w-0">
           {activeTab === 'chat' && (
             <>
               <button
@@ -326,13 +440,25 @@ function MainAppShell({
               </button>
             </>
           )}
+          {activeTab === 'swipe' && (
+            <button
+              type="button"
+              onClick={() => setIsMovieNightModalOpen(true)}
+              aria-label="Start or join Movie Night"
+              title="Movie Night"
+              className="pointer-events-auto px-2.5 sm:px-3.5 py-1.5 rounded-full bg-white/[0.05] hover:bg-white/10 border border-white/10 hover:border-white/20 text-white/85 hover:text-white inline-flex items-center justify-center gap-1.5 text-[11px] sm:text-xs font-medium whitespace-nowrap shrink-0 transition-all cursor-pointer active:scale-95 focus-visible:outline-2 focus-visible:outline-white/70 focus-visible:outline-offset-2"
+            >
+              <MovieNightIcon className="w-3.5 h-3.5 text-[#F5C518] shrink-0" />
+              <span>Movie Night</span>
+            </button>
+          )}
         </div>
 
-        <div className="flex items-center justify-center">
-          <LogoAnimation trigger={logoAnimTrigger} />
+        <div className="flex items-center justify-center shrink-0">
+          <LogoAnimation trigger={logoAnimTrigger} className="text-base sm:text-xl" />
         </div>
 
-        <div className="flex items-center justify-end">
+        <div className="flex items-center justify-end min-w-0">
           <button
             type="button"
             onClick={() => setIsQuickSearchOpen(true)}
@@ -341,10 +467,10 @@ function MainAppShell({
             title="Search movies & TV"
             className={`${
               isChatSidebarOpen ? "pointer-events-none" : "pointer-events-auto"
-            } h-9 w-9 sm:w-auto sm:h-9 sm:px-3.5 rounded-full bg-white/[0.05] hover:bg-white/10 border border-white/10 backdrop-blur-md text-white/75 hover:text-white flex items-center justify-center sm:gap-2 transition-all cursor-pointer active:scale-95 focus-visible:outline-2 focus-visible:outline-white/70 focus-visible:outline-offset-2`}
+            } px-2.5 sm:px-3.5 py-1.5 rounded-full bg-white/[0.05] hover:bg-white/10 border border-white/10 backdrop-blur-md text-white/80 hover:text-white inline-flex items-center justify-center gap-1.5 text-[11px] sm:text-xs font-medium whitespace-nowrap shrink-0 transition-all cursor-pointer active:scale-95 focus-visible:outline-2 focus-visible:outline-white/70 focus-visible:outline-offset-2`}
           >
-            <Search className="w-4 h-4 sm:w-3.5 sm:h-3.5 text-white/70 shrink-0" aria-hidden="true" />
-            <span className="hidden sm:inline text-xs font-medium text-white/70">Search</span>
+            <Search className="w-3.5 h-3.5 text-white/75 shrink-0" aria-hidden="true" />
+            <span>Search</span>
           </button>
         </div>
       </header>
@@ -408,6 +534,11 @@ function MainAppShell({
       <QuickSearchModal
         isOpen={isQuickSearchOpen}
         onClose={() => setIsQuickSearchOpen(false)}
+      />
+      <MovieNightModal
+        isOpen={isMovieNightModalOpen}
+        onClose={() => setIsMovieNightModalOpen(false)}
+        onRoomEntered={onEnterRoom}
       />
     </div>
     </>

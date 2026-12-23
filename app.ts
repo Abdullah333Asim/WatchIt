@@ -1,10 +1,10 @@
 import 'dotenv/config';
 import express from "express";
 import { db } from "./src/db/index";
-import { users, movies, swipes, conversations, messages } from "./src/db/schema";
+import { users, movies, swipes, conversations, messages, movieNightRooms, roomParticipants, roomVotes } from "./src/db/schema";
 import { eq, and, sql, desc, inArray } from "drizzle-orm";
 import { getRecommendations } from "./server/gemini";
-import { randomUUID } from "crypto";
+import { randomUUID, randomInt } from "crypto";
 import { requireAuth, optionalAuth, AuthRequest } from "./server/middleware";
 import {
   loadPopularMovies,
@@ -14,16 +14,20 @@ import {
   fetchMovieWatchProviders,
   discoverFilteredMovies,
   discoverFilteredTvShows,
+  fetchRoomDiscoverDeck,
   searchTMDBMovies,
   ensureMovieInDb,
   enrichChatMovies,
   parseMediaId,
+  GENRES,
+  TV_GENRES,
   DiscoverDecade,
   MovieDiscoverFilters,
   type MediaType,
   type SearchMediaFilter,
   type SearchTMDBMovie,
   type ChatMovieRef,
+  type RoomDeckMovie,
 } from "./server/tmdb";
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
@@ -1577,6 +1581,665 @@ export function createApp() {
     } catch (error) {
       console.error("Chat endpoint error", error);
       res.status(500).json({ error: "Internal server error" });
+    }
+  });
+
+  // ─── Collaborative "Movie Night" Room APIs ────────────────────────────────
+  const ROOM_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  const ROOM_VALID_DECADES = new Set<DiscoverDecade>([
+    "2020s",
+    "2010s",
+    "2000s",
+    "1990s",
+    "1980s",
+    "1970s",
+    "classic",
+  ]);
+  const ROOM_DECADE_ALIASES: Record<string, DiscoverDecade> = {
+    "90s": "1990s",
+    "80s": "1980s",
+    "70s": "1970s",
+  };
+
+  const generateRoomCode = (): string => {
+    let code = "";
+    for (let i = 0; i < 6; i++) {
+      code += ROOM_CODE_ALPHABET[randomInt(0, ROOM_CODE_ALPHABET.length)];
+    }
+    return code;
+  };
+
+  const sanitizeRoomCode = (raw: unknown): string =>
+    typeof raw === "string" ? raw.trim().toUpperCase().replace(/[^A-Z0-9]/g, "") : "";
+
+  const matchesEraYear = (year: number, era?: DiscoverDecade): boolean => {
+    if (!era) return true;
+    if (!Number.isFinite(year) || year <= 0) return false;
+    switch (era) {
+      case "2020s":
+        return year >= 2020 && year <= 2029;
+      case "2010s":
+        return year >= 2010 && year <= 2019;
+      case "2000s":
+        return year >= 2000 && year <= 2009;
+      case "1990s":
+        return year >= 1990 && year <= 1999;
+      case "1980s":
+        return year >= 1980 && year <= 1989;
+      case "1970s":
+        return year >= 1970 && year <= 1979;
+      case "classic":
+        return year <= 1969;
+      default:
+        return true;
+    }
+  };
+
+  const normalizeRoomDeckItem = (raw: any): RoomDeckMovie | null => {
+    if (!raw || !raw.id || !raw.title) return null;
+    const posterUrl =
+      typeof raw.poster_url === "string" && raw.poster_url.trim()
+        ? raw.poster_url.trim()
+        : typeof raw.poster === "string" && raw.poster.trim()
+        ? raw.poster.trim()
+        : "";
+    if (!posterUrl || !posterUrl.startsWith("http")) return null;
+
+    const idStr = String(raw.id).trim();
+    const mediaType: MediaType =
+      raw.media_type === "tv" || idStr.startsWith("tv-") ? "tv" : "movie";
+    const genresList: string[] = Array.isArray(raw.genres)
+      ? raw.genres.filter((g: any) => typeof g === "string" && g.trim().length > 0)
+      : typeof raw.genre === "string" && raw.genre.trim() && raw.genre.trim() !== "Unknown"
+      ? raw.genre.split(",").map((g: string) => g.trim()).filter(Boolean)
+      : [];
+    const overview =
+      (typeof raw.overview === "string" && raw.overview.trim()) ||
+      (typeof raw.synopsis === "string" && raw.synopsis.trim()) ||
+      "No synopsis available.";
+    const ratingNum = Number(raw.rating);
+
+    return {
+      id: idStr,
+      title: String(raw.title).trim(),
+      year: Number(raw.year) || 0,
+      genre: genresList.join(", ") || "Unknown",
+      genres: genresList,
+      duration: typeof raw.duration === "string" ? raw.duration : "",
+      synopsis: overview,
+      overview,
+      poster_url: posterUrl,
+      poster: posterUrl,
+      rating: Number.isFinite(ratingNum) ? parseFloat(ratingNum.toFixed(1)) : 0,
+      imdb_id: typeof raw.imdb_id === "string" && raw.imdb_id.trim() ? raw.imdb_id.trim() : null,
+      trailer_key:
+        typeof raw.trailer_key === "string" && raw.trailer_key.trim()
+          ? raw.trailer_key.trim()
+          : null,
+      media_type: mediaType,
+    };
+  };
+
+  const parseRoomDeckJson = (deckJson: string): RoomDeckMovie[] => {
+    try {
+      const parsed = JSON.parse(deckJson);
+      if (!Array.isArray(parsed)) return [];
+      const out: RoomDeckMovie[] = [];
+      const seen = new Set<string>();
+      for (const item of parsed) {
+        const normalized = normalizeRoomDeckItem(item);
+        if (!normalized || seen.has(normalized.id)) continue;
+        seen.add(normalized.id);
+        out.push(normalized);
+      }
+      return out;
+    } catch {
+      return [];
+    }
+  };
+
+  const interleaveRoomDeck = (
+    watchlistItems: RoomDeckMovie[],
+    discoveredItems: RoomDeckMovie[],
+    maxSize = 30
+  ): RoomDeckMovie[] => {
+    const result: RoomDeckMovie[] = [];
+    const seen = new Set<string>();
+    let wIdx = 0;
+    let dIdx = 0;
+
+    const pushUnique = (item: RoomDeckMovie | undefined) => {
+      if (!item || seen.has(item.id) || result.length >= maxSize) return;
+      seen.add(item.id);
+      result.push(item);
+    };
+
+    while (
+      result.length < maxSize &&
+      (wIdx < watchlistItems.length || dIdx < discoveredItems.length)
+    ) {
+      if (wIdx < watchlistItems.length) {
+        pushUnique(watchlistItems[wIdx++]);
+      }
+      if (dIdx < discoveredItems.length) {
+        pushUnique(discoveredItems[dIdx++]);
+      }
+      if (dIdx < discoveredItems.length) {
+        pushUnique(discoveredItems[dIdx++]);
+      }
+    }
+
+    return result;
+  };
+
+  interface RoomParticipantDto {
+    id: string;
+    name: string;
+    username: string | null;
+    avatarUrl: string | null;
+  }
+
+  interface RoomMatchDto {
+    movieId: string;
+    movie: RoomDeckMovie;
+    matchedAt: string;
+    yesUserIds: string[];
+  }
+
+  const findActiveRoomByCode = async (code: string) => {
+    const res = await db
+      .select()
+      .from(movieNightRooms)
+      .where(and(sql`UPPER(${movieNightRooms.code}) = ${code}`, eq(movieNightRooms.status, "active")))
+      .limit(1);
+    return res[0] ?? null;
+  };
+
+  const buildRoomStatePayload = async (
+    room: typeof movieNightRooms.$inferSelect,
+    userId: string,
+    compact: boolean
+  ) => {
+    const deck = parseRoomDeckJson(room.deckJson);
+    const deckById = new Map(deck.map((m) => [m.id, m]));
+
+    const [participantsResult, votesResult] = await Promise.all([
+      db.execute(sql`
+        SELECT u.id, u.name, u.username, u.avatar_url, rp.joined_at
+        FROM room_participants rp
+        JOIN users u ON rp.user_id = u.id
+        WHERE rp.room_id = ${room.id}
+        ORDER BY rp.joined_at ASC
+      `),
+      db.execute(sql`
+        SELECT user_id, movie_id, vote, voted_at
+        FROM room_votes
+        WHERE room_id = ${room.id}
+      `),
+    ]);
+
+    const participantRows = (participantsResult.rows || participantsResult) as any[];
+    const voteRows = (votesResult.rows || votesResult) as any[];
+
+    const participants: RoomParticipantDto[] = participantRows.map((row) => ({
+      id: String(row.id),
+      name: String(row.name || row.username || "Guest").trim() || "Guest",
+      username: typeof row.username === "string" && row.username.trim() ? row.username.trim() : null,
+      avatarUrl:
+        typeof row.avatar_url === "string" && row.avatar_url.trim() ? row.avatar_url.trim() : null,
+    }));
+
+    const participantIdSet = new Set(participants.map((p) => p.id));
+    const myVotes: Record<string, "yes" | "no"> = {};
+    const voteCounts: Record<string, number> = {};
+    for (const p of participants) {
+      voteCounts[p.id] = 0;
+    }
+
+    const yesVotesByMovie = new Map<string, { users: Set<string>; latestAtMs: number }>();
+
+    for (const row of voteRows) {
+      const uid = String(row.user_id);
+      const mid = String(row.movie_id);
+      const voteVal = row.vote === "yes" ? "yes" : row.vote === "no" ? "no" : null;
+      if (!voteVal) continue;
+
+      if (uid === userId) {
+        myVotes[mid] = voteVal;
+      }
+
+      if (!participantIdSet.has(uid)) continue;
+      voteCounts[uid] = (voteCounts[uid] ?? 0) + 1;
+
+      if (voteVal === "yes") {
+        const votedMs = row.voted_at ? new Date(row.voted_at).getTime() : Date.now();
+        const safeMs = Number.isFinite(votedMs) ? votedMs : Date.now();
+        const entry = yesVotesByMovie.get(mid) ?? { users: new Set<string>(), latestAtMs: 0 };
+        entry.users.add(uid);
+        if (safeMs > entry.latestAtMs) {
+          entry.latestAtMs = safeMs;
+        }
+        yesVotesByMovie.set(mid, entry);
+      }
+    }
+
+    const matches: RoomMatchDto[] = [];
+    if (participants.length >= 2) {
+      for (const [movieId, entry] of yesVotesByMovie.entries()) {
+        if (entry.users.size === participants.length) {
+          const movie = deckById.get(movieId);
+          if (!movie) continue;
+          matches.push({
+            movieId,
+            movie,
+            matchedAt: new Date(entry.latestAtMs || Date.now()).toISOString(),
+            yesUserIds: participants.map((p) => p.id),
+          });
+        }
+      }
+      matches.sort((a, b) => new Date(b.matchedAt).getTime() - new Date(a.matchedAt).getTime());
+    }
+
+    return {
+      room: {
+        id: room.id,
+        code: room.code,
+        hostId: room.hostId,
+        mediaType: (room.mediaType === "tv" ? "tv" : "movie") as MediaType,
+        status: room.status,
+        createdAt:
+          room.createdAt instanceof Date
+            ? room.createdAt.toISOString()
+            : new Date(room.createdAt).toISOString(),
+      },
+      participants,
+      ...(compact ? {} : { deck }),
+      myVotes,
+      matches,
+      voteCounts,
+    };
+  };
+
+  app.post("/api/rooms", requireAuth, async (req, res) => {
+    const userId = (req as AuthRequest).user!.uid;
+    const body = req.body ?? {};
+    const mediaType: MediaType = body.mediaType === "tv" ? "tv" : "movie";
+    const genreMap = mediaType === "tv" ? TV_GENRES : GENRES;
+
+    const genres: number[] = Array.isArray(body.genres)
+      ? Array.from(
+          new Set<number>(
+            body.genres
+              .map((g: unknown) => Number(g))
+              .filter((id: number) => Number.isInteger(id) && Boolean(genreMap[id]))
+          )
+        )
+      : [];
+
+    const rawEra =
+      typeof body.era === "string"
+        ? body.era.trim().toLowerCase()
+        : typeof body.decade === "string"
+        ? body.decade.trim().toLowerCase()
+        : "";
+    const normalizedEra = ROOM_DECADE_ALIASES[rawEra] ?? rawEra;
+    const era = ROOM_VALID_DECADES.has(normalizedEra as DiscoverDecade)
+      ? (normalizedEra as DiscoverDecade)
+      : undefined;
+
+    const parsedMinRating =
+      typeof body.minRating === "number"
+        ? body.minRating
+        : typeof body.minRating === "string"
+        ? parseFloat(body.minRating)
+        : NaN;
+    const minRating =
+      Number.isFinite(parsedMinRating) && parsedMinRating > 0 && parsedMinRating <= 10
+        ? parsedMinRating
+        : undefined;
+
+    const includeWatchlist = Boolean(body.includeWatchlist);
+    const TARGET_DECK_SIZE = 28;
+
+    try {
+      let watchlistItems: RoomDeckMovie[] = [];
+      const excludeIds = new Set<string>();
+
+      if (includeWatchlist) {
+        const wlResult = await db.execute(sql`
+          SELECT
+            m.id,
+            m.title,
+            m.year,
+            m.genre,
+            m.duration,
+            m.synopsis,
+            m.poster_url,
+            m.rating,
+            m.imdb_id,
+            m.trailer_key,
+            m.media_type
+          FROM swipes s
+          JOIN movies m ON s.movie_id = m.id
+          WHERE s.user_id = ${userId}
+            AND s.action = 'Watchlist'
+            AND m.media_type = ${mediaType}
+            AND m.poster_url IS NOT NULL
+            AND m.poster_url != ''
+            AND m.poster_url LIKE 'http%'
+          ORDER BY s.timestamp DESC
+          LIMIT 60
+        `);
+        const wlRows = (wlResult.rows || wlResult) as any[];
+        const selectedGenreNames = new Set(
+          genres.map((gid) => genreMap[gid]?.toLowerCase()).filter(Boolean)
+        );
+
+        for (const row of wlRows) {
+          if (watchlistItems.length >= 10) break;
+          const normalized = normalizeRoomDeckItem(row);
+          if (!normalized || excludeIds.has(normalized.id)) continue;
+
+          if (era && !matchesEraYear(normalized.year, era)) continue;
+          if (minRating !== undefined && normalized.rating < minRating) continue;
+          if (selectedGenreNames.size > 0) {
+            const itemGenresLower = normalized.genres.map((g) => g.toLowerCase());
+            const hasGenreMatch = itemGenresLower.some((g) => selectedGenreNames.has(g));
+            if (!hasGenreMatch) continue;
+          }
+
+          excludeIds.add(normalized.id);
+          watchlistItems.push(normalized);
+        }
+      }
+
+      const discoverTarget = Math.max(TARGET_DECK_SIZE - watchlistItems.length, 18);
+      const discoveredItems = await fetchRoomDiscoverDeck(
+        mediaType,
+        {
+          ...(genres.length > 0 ? { genres } : {}),
+          ...(era ? { decade: era } : {}),
+          ...(minRating !== undefined ? { minRating } : {}),
+        },
+        discoverTarget,
+        excludeIds
+      );
+
+      const deck = includeWatchlist
+        ? interleaveRoomDeck(watchlistItems, discoveredItems, 30)
+        : discoveredItems.slice(0, 30);
+
+      if (deck.length === 0) {
+        return res.status(400).json({
+          error: "No titles matched those filters. Try widening your genres or era.",
+        });
+      }
+
+      const filtersPayload =
+        genres.length > 0 || era || minRating !== undefined || includeWatchlist
+          ? JSON.stringify({
+              ...(genres.length > 0 ? { genres } : {}),
+              ...(era ? { era } : {}),
+              ...(minRating !== undefined ? { minRating } : {}),
+              includeWatchlist,
+            })
+          : null;
+
+      const roomId = randomUUID();
+      const createdAt = new Date();
+      let code = "";
+      let inserted = false;
+
+      for (let attempt = 0; attempt < 8; attempt++) {
+        code = generateRoomCode();
+        try {
+          await db.insert(movieNightRooms).values({
+            id: roomId,
+            code,
+            hostId: userId,
+            mediaType,
+            filtersJson: filtersPayload,
+            deckJson: JSON.stringify(deck),
+            status: "active",
+            createdAt,
+          });
+          inserted = true;
+          break;
+        } catch (err: any) {
+          if (err?.code === "23505" || err?.cause?.code === "23505") {
+            continue;
+          }
+          throw err;
+        }
+      }
+
+      if (!inserted || !code) {
+        return res.status(500).json({ error: "Could not allocate a unique room code. Please retry." });
+      }
+
+      await db
+        .insert(roomParticipants)
+        .values({ roomId, userId, joinedAt: createdAt })
+        .onConflictDoNothing();
+
+      const hostRow = (
+        await db
+          .select({
+            id: users.id,
+            name: users.name,
+            username: users.username,
+            avatarUrl: users.avatarUrl,
+          })
+          .from(users)
+          .where(eq(users.id, userId))
+          .limit(1)
+      )[0];
+
+      const participants: RoomParticipantDto[] = [
+        {
+          id: userId,
+          name: String(hostRow?.name || hostRow?.username || "Host").trim() || "Host",
+          username: hostRow?.username || null,
+          avatarUrl: hostRow?.avatarUrl || null,
+        },
+      ];
+
+      return res.status(201).json({
+        code,
+        roomId,
+        mediaType,
+        room: {
+          id: roomId,
+          code,
+          hostId: userId,
+          mediaType,
+          status: "active",
+          createdAt: createdAt.toISOString(),
+        },
+        deck,
+        participants,
+        myVotes: {},
+        matches: [],
+        voteCounts: { [userId]: 0 },
+      });
+    } catch (error) {
+      console.error("Create room error", error);
+      if (isTransientDbError(error)) {
+        return res.status(503).json({ error: "Database temporarily unavailable, please retry." });
+      }
+      return res.status(500).json({ error: "Internal server error" });
+    }
+  });
+
+  app.post("/api/rooms/:code/join", requireAuth, async (req, res) => {
+    const userId = (req as AuthRequest).user!.uid;
+    const code = sanitizeRoomCode(req.params.code);
+    if (!code) {
+      return res.status(404).json({ error: "Room not found or no longer active." });
+    }
+
+    try {
+      const room = await findActiveRoomByCode(code);
+      if (!room) {
+        return res.status(404).json({ error: "Room not found or no longer active." });
+      }
+
+      await db
+        .insert(roomParticipants)
+        .values({ roomId: room.id, userId, joinedAt: new Date() })
+        .onConflictDoNothing();
+
+      const payload = await buildRoomStatePayload(room, userId, false);
+      return res.json(payload);
+    } catch (error) {
+      console.error("Join room error", error);
+      if (isTransientDbError(error)) {
+        return res.status(503).json({ error: "Database temporarily unavailable, please retry." });
+      }
+      return res.status(500).json({ error: "Internal server error" });
+    }
+  });
+
+  app.get("/api/rooms/:code/state", requireAuth, async (req, res) => {
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+    res.setHeader("Pragma", "no-cache");
+    res.setHeader("Expires", "0");
+
+    const userId = (req as AuthRequest).user!.uid;
+    const code = sanitizeRoomCode(req.params.code);
+    if (!code) {
+      return res.status(404).json({ error: "Room not found or no longer active." });
+    }
+
+    const compact = req.query.compact === "1" || req.query.compact === "true";
+
+    try {
+      const room = await findActiveRoomByCode(code);
+      if (!room) {
+        return res.status(404).json({ error: "Room not found or no longer active." });
+      }
+
+      await db
+        .insert(roomParticipants)
+        .values({ roomId: room.id, userId, joinedAt: new Date() })
+        .onConflictDoNothing();
+
+      const payload = await buildRoomStatePayload(room, userId, compact);
+      return res.json(payload);
+    } catch (error) {
+      console.error("Get room state error", error);
+      if (isTransientDbError(error)) {
+        return res.status(503).json({ error: "Database temporarily unavailable, please retry." });
+      }
+      return res.status(500).json({ error: "Internal server error" });
+    }
+  });
+
+  app.post("/api/rooms/:code/vote", requireAuth, async (req, res) => {
+    const userId = (req as AuthRequest).user!.uid;
+    const code = sanitizeRoomCode(req.params.code);
+    const normalizedMovieId =
+      typeof req.body?.movieId === "string" ? req.body.movieId.trim() : "";
+    const vote = req.body?.vote === "yes" ? "yes" : req.body?.vote === "no" ? "no" : null;
+
+    if (!code) {
+      return res.status(404).json({ error: "Room not found or no longer active." });
+    }
+    if (!normalizedMovieId || !vote) {
+      return res.status(400).json({ error: "movieId and vote ('yes' | 'no') are required." });
+    }
+
+    try {
+      const room = await findActiveRoomByCode(code);
+      if (!room) {
+        return res.status(404).json({ error: "Room not found or no longer active." });
+      }
+
+      await db
+        .insert(roomParticipants)
+        .values({ roomId: room.id, userId, joinedAt: new Date() })
+        .onConflictDoNothing();
+
+      const now = new Date();
+      await db
+        .insert(roomVotes)
+        .values({
+          roomId: room.id,
+          userId,
+          movieId: normalizedMovieId,
+          vote,
+          votedAt: now,
+        })
+        .onConflictDoUpdate({
+          target: [roomVotes.roomId, roomVotes.userId, roomVotes.movieId],
+          set: { vote, votedAt: now },
+        });
+
+      const state = await buildRoomStatePayload(room, userId, true);
+      const matchedEntry =
+        vote === "yes" ? state.matches.find((m) => m.movieId === normalizedMovieId) : undefined;
+
+      return res.json({
+        success: true,
+        isMatch: Boolean(matchedEntry),
+        ...(matchedEntry ? { matchedMovie: matchedEntry.movie } : {}),
+        matches: state.matches,
+        voteCounts: state.voteCounts,
+      });
+    } catch (error) {
+      console.error("Room vote error", error);
+      if (isTransientDbError(error)) {
+        return res.status(503).json({ error: "Database temporarily unavailable, please retry." });
+      }
+      return res.status(500).json({ error: "Internal server error" });
+    }
+  });
+
+  app.post("/api/rooms/:code/leave", requireAuth, async (req, res) => {
+    const userId = (req as AuthRequest).user!.uid;
+    const code = sanitizeRoomCode(req.params.code);
+    if (!code) {
+      return res.status(404).json({ error: "Room not found" });
+    }
+
+    try {
+      const room = (
+        await db
+          .select({ id: movieNightRooms.id, status: movieNightRooms.status })
+          .from(movieNightRooms)
+          .where(sql`UPPER(${movieNightRooms.code}) = ${code}`)
+          .limit(1)
+      )[0];
+
+      if (!room) {
+        return res.status(404).json({ error: "Room not found" });
+      }
+
+      await db
+        .delete(roomParticipants)
+        .where(and(eq(roomParticipants.roomId, room.id), eq(roomParticipants.userId, userId)));
+
+      const countRes = await db.execute(sql`
+        SELECT COUNT(*)::int AS remaining
+        FROM room_participants
+        WHERE room_id = ${room.id}
+      `);
+      const remaining = Number(((countRes.rows || countRes)[0] as any)?.remaining ?? 0);
+
+      if (remaining === 0 && room.status !== "closed") {
+        await db
+          .update(movieNightRooms)
+          .set({ status: "closed" })
+          .where(eq(movieNightRooms.id, room.id));
+      }
+
+      return res.json({ success: true, closed: remaining === 0 });
+    } catch (error) {
+      console.error("Leave room error", error);
+      if (isTransientDbError(error)) {
+        return res.status(503).json({ error: "Database temporarily unavailable, please retry." });
+      }
+      return res.status(500).json({ error: "Internal server error" });
     }
   });
 

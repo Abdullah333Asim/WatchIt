@@ -57,3 +57,39 @@ export const messages = pgTable('messages', {
 }, (table) => ({
   conversationIdIdx: index('messages_conversation_id_idx').on(table.conversationId)
 }));
+
+export const movieNightRooms = pgTable('movie_night_rooms', {
+  id: text('id').primaryKey(),
+  code: text('code').notNull().unique(),
+  hostId: text('host_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  mediaType: text('media_type').notNull().default('movie'),
+  filtersJson: text('filters_json'),
+  deckJson: text('deck_json').notNull(),
+  status: text('status').notNull().default('active'),
+  createdAt: timestamp('created_at').notNull().defaultNow()
+}, (table) => ({
+  hostIdIdx: index('movie_night_rooms_host_id_idx').on(table.hostId),
+  statusIdx: index('movie_night_rooms_status_idx').on(table.status)
+}));
+
+export const roomParticipants = pgTable('room_participants', {
+  roomId: text('room_id').notNull().references(() => movieNightRooms.id, { onDelete: 'cascade' }),
+  userId: text('user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  joinedAt: timestamp('joined_at').notNull().defaultNow()
+}, (table) => ({
+  pk: primaryKey({ columns: [table.roomId, table.userId] }),
+  roomIdIdx: index('room_participants_room_id_idx').on(table.roomId),
+  userIdIdx: index('room_participants_user_id_idx').on(table.userId)
+}));
+
+export const roomVotes = pgTable('room_votes', {
+  roomId: text('room_id').notNull().references(() => movieNightRooms.id, { onDelete: 'cascade' }),
+  userId: text('user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  movieId: text('movie_id').notNull(),
+  vote: text('vote').notNull(),
+  votedAt: timestamp('voted_at').notNull().defaultNow()
+}, (table) => ({
+  pk: primaryKey({ columns: [table.roomId, table.userId, table.movieId] }),
+  roomIdIdx: index('room_votes_room_id_idx').on(table.roomId),
+  roomMovieIdx: index('room_votes_room_movie_idx').on(table.roomId, table.movieId)
+}));

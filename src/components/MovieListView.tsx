@@ -647,8 +647,8 @@ export default function MovieListView({ listType, onBack }: { listType: 'Watched
 
   return (
     <div className="w-full px-4 sm:px-6 lg:px-8 py-6 pb-32 flex flex-col md:flex-row gap-6 lg:gap-8 relative">
-      {/* Desktop Filter Sidebar (Pins flush left on PC view) */}
-      <aside className="hidden md:block w-64 lg:w-72 shrink-0 md:sticky md:top-20 self-start">
+      {/* Desktop Filter Sidebar (Pins flush left and stays anchored while scrolling) */}
+      <aside className="hidden md:block w-64 lg:w-72 shrink-0 md:sticky md:top-20 md:self-start md:max-h-[calc(100vh-7.5rem)] md:overflow-y-auto lg:sticky lg:top-20 lg:self-start lg:max-h-[calc(100vh-7.5rem)] lg:overflow-y-auto custom-scrollbar">
         <div className="bg-[#141313] border border-white/10 rounded-[12px] p-5 shadow-2xl space-y-6">
           <div className="flex justify-between items-center pb-3 border-b border-white/10">
             <h3 className="font-semibold text-sm text-white flex items-center gap-2">

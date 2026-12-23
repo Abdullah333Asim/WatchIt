@@ -47,7 +47,10 @@ var schema_exports = {};
 __export(schema_exports, {
   conversations: () => conversations,
   messages: () => messages,
+  movieNightRooms: () => movieNightRooms,
   movies: () => movies,
+  roomParticipants: () => roomParticipants,
+  roomVotes: () => roomVotes,
   swipes: () => swipes,
   users: () => users
 });
@@ -103,6 +106,39 @@ var messages = (0, import_pg_core.pgTable)("messages", {
   timestamp: (0, import_pg_core.timestamp)("timestamp").defaultNow()
 }, (table) => ({
   conversationIdIdx: (0, import_pg_core.index)("messages_conversation_id_idx").on(table.conversationId)
+}));
+var movieNightRooms = (0, import_pg_core.pgTable)("movie_night_rooms", {
+  id: (0, import_pg_core.text)("id").primaryKey(),
+  code: (0, import_pg_core.text)("code").notNull().unique(),
+  hostId: (0, import_pg_core.text)("host_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+  mediaType: (0, import_pg_core.text)("media_type").notNull().default("movie"),
+  filtersJson: (0, import_pg_core.text)("filters_json"),
+  deckJson: (0, import_pg_core.text)("deck_json").notNull(),
+  status: (0, import_pg_core.text)("status").notNull().default("active"),
+  createdAt: (0, import_pg_core.timestamp)("created_at").notNull().defaultNow()
+}, (table) => ({
+  hostIdIdx: (0, import_pg_core.index)("movie_night_rooms_host_id_idx").on(table.hostId),
+  statusIdx: (0, import_pg_core.index)("movie_night_rooms_status_idx").on(table.status)
+}));
+var roomParticipants = (0, import_pg_core.pgTable)("room_participants", {
+  roomId: (0, import_pg_core.text)("room_id").notNull().references(() => movieNightRooms.id, { onDelete: "cascade" }),
+  userId: (0, import_pg_core.text)("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+  joinedAt: (0, import_pg_core.timestamp)("joined_at").notNull().defaultNow()
+}, (table) => ({
+  pk: (0, import_pg_core.primaryKey)({ columns: [table.roomId, table.userId] }),
+  roomIdIdx: (0, import_pg_core.index)("room_participants_room_id_idx").on(table.roomId),
+  userIdIdx: (0, import_pg_core.index)("room_participants_user_id_idx").on(table.userId)
+}));
+var roomVotes = (0, import_pg_core.pgTable)("room_votes", {
+  roomId: (0, import_pg_core.text)("room_id").notNull().references(() => movieNightRooms.id, { onDelete: "cascade" }),
+  userId: (0, import_pg_core.text)("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+  movieId: (0, import_pg_core.text)("movie_id").notNull(),
+  vote: (0, import_pg_core.text)("vote").notNull(),
+  votedAt: (0, import_pg_core.timestamp)("voted_at").notNull().defaultNow()
+}, (table) => ({
+  pk: (0, import_pg_core.primaryKey)({ columns: [table.roomId, table.userId, table.movieId] }),
+  roomIdIdx: (0, import_pg_core.index)("room_votes_room_id_idx").on(table.roomId),
+  roomMovieIdx: (0, import_pg_core.index)("room_votes_room_movie_idx").on(table.roomId, table.movieId)
 }));
 
 // src/db/index.ts
@@ -1329,6 +1365,176 @@ async function enrichChatMovies(refs) {
   }
   return enriched;
 }
+function shuffleInPlace(items) {
+  for (let i = items.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [items[i], items[j]] = [items[j], items[i]];
+  }
+  return items;
+}
+async function fetchRoomDiscoverDeck(mediaType, filters, targetCount = 28, excludeIds = /* @__PURE__ */ new Set()) {
+  const safeTarget = Math.max(1, Math.min(30, Math.floor(targetCount)));
+  const genreMap = mediaType === "tv" ? TV_GENRES : GENRES;
+  const explicitGenres = (filters.genres || []).filter(
+    (id) => Number.isInteger(id) && Boolean(genreMap[id])
+  );
+  const hasFilters = Boolean(
+    explicitGenres.length > 0 || filters.decade || typeof filters.minRating === "number" && Number.isFinite(filters.minRating) && filters.minRating > 0
+  );
+  const collected = [];
+  const seen = new Set(excludeIds);
+  const runDiscoverPass = async (minVotes, pagesToFetch) => {
+    if (!TMDB_API_KEY) return;
+    const baseParams = new URLSearchParams({
+      api_key: TMDB_API_KEY,
+      language: "en-US",
+      include_adult: "false",
+      sort_by: "popularity.desc",
+      "vote_count.gte": String(minVotes)
+    });
+    if (mediaType === "movie") {
+      baseParams.set("include_video", "false");
+    }
+    if (explicitGenres.length > 0) {
+      baseParams.set("with_genres", explicitGenres.join("|"));
+    }
+    applyDecadeParams(
+      baseParams,
+      filters.decade,
+      mediaType === "tv" ? "first_air_date" : "primary_release_date"
+    );
+    if (typeof filters.minRating === "number" && Number.isFinite(filters.minRating) && filters.minRating > 0 && filters.minRating <= 10) {
+      baseParams.set("vote_average.gte", String(filters.minRating));
+    }
+    const endpoint = `${TMDB_BASE_URL}/discover/${mediaType}`;
+    for (const p of pagesToFetch) {
+      if (collected.length >= safeTarget + 10) break;
+      const params = new URLSearchParams(baseParams);
+      params.set("page", String(p));
+      try {
+        const res = await fetch(`${endpoint}?${params.toString()}`);
+        if (!res.ok) {
+          console.error(`TMDB room discover ${mediaType} error`, res.status, await res.text());
+          break;
+        }
+        const data = await res.json();
+        const results = Array.isArray(data?.results) ? data.results : [];
+        const totalPages = typeof data?.total_pages === "number" ? data.total_pages : p;
+        for (const item of results) {
+          if (!item?.id || !item.poster_path) continue;
+          const rawTitle = mediaType === "tv" ? item.name || item.original_name : item.title || item.original_title;
+          const title = typeof rawTitle === "string" ? rawTitle.trim() : "";
+          if (!title) continue;
+          const idStr = mediaType === "tv" ? `tv-${item.id}` : String(item.id);
+          if (seen.has(idStr)) continue;
+          seen.add(idStr);
+          const year = parseYear(
+            mediaType === "tv" ? item.first_air_date : item.release_date,
+            0
+          );
+          const genresList = (item.genre_ids || []).map((gid) => genreMap[gid]).filter(Boolean);
+          const posterUrl = `https://image.tmdb.org/t/p/w500${item.poster_path}`;
+          const overview = typeof item.overview === "string" && item.overview.trim().length > 0 ? item.overview.trim() : "No synopsis available.";
+          const rating = item.vote_average ? parseFloat(Number(item.vote_average).toFixed(1)) : 0;
+          collected.push({
+            id: idStr,
+            title,
+            year,
+            genre: genresList.join(", ") || "Unknown",
+            genres: genresList,
+            duration: "",
+            synopsis: overview,
+            overview,
+            poster_url: posterUrl,
+            poster: posterUrl,
+            rating,
+            imdb_id: null,
+            trailer_key: null,
+            media_type: mediaType
+          });
+        }
+        if (p >= totalPages || results.length === 0) {
+          break;
+        }
+      } catch (e) {
+        console.error(`Failed to discover TMDB ${mediaType} for room deck`, e);
+        break;
+      }
+    }
+  };
+  if (TMDB_API_KEY) {
+    const pages = hasFilters ? [1, 2, 3] : [1, 2 + Math.floor(Math.random() * 3), 2];
+    const uniquePages = Array.from(new Set(pages));
+    await runDiscoverPass(100, uniquePages);
+    if (collected.length < Math.min(safeTarget, 15) && hasFilters) {
+      await runDiscoverPass(20, [1, 2]);
+    }
+  } else {
+    try {
+      const fallbackRes = await db.execute(import_drizzle_orm2.sql`
+        SELECT id, title, year, genre, duration, synopsis, poster_url, rating, imdb_id, trailer_key, media_type
+        FROM movies
+        WHERE media_type = ${mediaType}
+          AND poster_url IS NOT NULL
+          AND poster_url != ''
+          AND poster_url LIKE 'http%'
+        ORDER BY RANDOM()
+        LIMIT ${safeTarget + 10}
+      `);
+      const rows = fallbackRes.rows || fallbackRes;
+      for (const row of rows) {
+        const idStr = String(row.id);
+        if (seen.has(idStr) || !row.poster_url) continue;
+        seen.add(idStr);
+        const genresList = typeof row.genre === "string" && row.genre.trim() && row.genre !== "Unknown" ? row.genre.split(",").map((g) => g.trim()).filter(Boolean) : [];
+        const overview = typeof row.synopsis === "string" && row.synopsis.trim() ? row.synopsis.trim() : "No synopsis available.";
+        collected.push({
+          id: idStr,
+          title: String(row.title || "").trim(),
+          year: Number(row.year) || 0,
+          genre: genresList.join(", ") || "Unknown",
+          genres: genresList,
+          duration: typeof row.duration === "string" ? row.duration : "",
+          synopsis: overview,
+          overview,
+          poster_url: String(row.poster_url),
+          poster: String(row.poster_url),
+          rating: Number.isFinite(Number(row.rating)) ? parseFloat(Number(row.rating).toFixed(1)) : 0,
+          imdb_id: row.imdb_id || null,
+          trailer_key: row.trailer_key || null,
+          media_type: mediaType
+        });
+      }
+    } catch (e) {
+      console.error("Fallback room deck query failed", e);
+    }
+  }
+  if (collected.length === 0) return [];
+  shuffleInPlace(collected);
+  const selected = collected.slice(0, safeTarget);
+  try {
+    const ids = selected.map((m) => m.id);
+    const cached = await db.select({
+      id: movies.id,
+      duration: movies.duration,
+      imdbId: movies.imdbId,
+      trailerKey: movies.trailerKey
+    }).from(movies).where((0, import_drizzle_orm2.inArray)(movies.id, ids));
+    const cachedMap = new Map(cached.map((c) => [c.id, c]));
+    return selected.map((item) => {
+      const hit = cachedMap.get(item.id);
+      if (!hit) return item;
+      return {
+        ...item,
+        duration: hit.duration || item.duration,
+        imdb_id: hit.imdbId || item.imdb_id,
+        trailer_key: hit.trailerKey || item.trailer_key
+      };
+    });
+  } catch (_) {
+    return selected;
+  }
+}
 
 // app.ts
 var import_bcryptjs = __toESM(require("bcryptjs"));
@@ -2525,6 +2731,486 @@ function createApp() {
     } catch (error) {
       console.error("Chat endpoint error", error);
       res.status(500).json({ error: "Internal server error" });
+    }
+  });
+  const ROOM_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  const ROOM_VALID_DECADES = /* @__PURE__ */ new Set([
+    "2020s",
+    "2010s",
+    "2000s",
+    "1990s",
+    "1980s",
+    "1970s",
+    "classic"
+  ]);
+  const ROOM_DECADE_ALIASES = {
+    "90s": "1990s",
+    "80s": "1980s",
+    "70s": "1970s"
+  };
+  const generateRoomCode = () => {
+    let code = "";
+    for (let i = 0; i < 6; i++) {
+      code += ROOM_CODE_ALPHABET[(0, import_crypto.randomInt)(0, ROOM_CODE_ALPHABET.length)];
+    }
+    return code;
+  };
+  const sanitizeRoomCode = (raw) => typeof raw === "string" ? raw.trim().toUpperCase().replace(/[^A-Z0-9]/g, "") : "";
+  const matchesEraYear = (year, era) => {
+    if (!era) return true;
+    if (!Number.isFinite(year) || year <= 0) return false;
+    switch (era) {
+      case "2020s":
+        return year >= 2020 && year <= 2029;
+      case "2010s":
+        return year >= 2010 && year <= 2019;
+      case "2000s":
+        return year >= 2e3 && year <= 2009;
+      case "1990s":
+        return year >= 1990 && year <= 1999;
+      case "1980s":
+        return year >= 1980 && year <= 1989;
+      case "1970s":
+        return year >= 1970 && year <= 1979;
+      case "classic":
+        return year <= 1969;
+      default:
+        return true;
+    }
+  };
+  const normalizeRoomDeckItem = (raw) => {
+    if (!raw || !raw.id || !raw.title) return null;
+    const posterUrl = typeof raw.poster_url === "string" && raw.poster_url.trim() ? raw.poster_url.trim() : typeof raw.poster === "string" && raw.poster.trim() ? raw.poster.trim() : "";
+    if (!posterUrl || !posterUrl.startsWith("http")) return null;
+    const idStr = String(raw.id).trim();
+    const mediaType = raw.media_type === "tv" || idStr.startsWith("tv-") ? "tv" : "movie";
+    const genresList = Array.isArray(raw.genres) ? raw.genres.filter((g) => typeof g === "string" && g.trim().length > 0) : typeof raw.genre === "string" && raw.genre.trim() && raw.genre.trim() !== "Unknown" ? raw.genre.split(",").map((g) => g.trim()).filter(Boolean) : [];
+    const overview = typeof raw.overview === "string" && raw.overview.trim() || typeof raw.synopsis === "string" && raw.synopsis.trim() || "No synopsis available.";
+    const ratingNum = Number(raw.rating);
+    return {
+      id: idStr,
+      title: String(raw.title).trim(),
+      year: Number(raw.year) || 0,
+      genre: genresList.join(", ") || "Unknown",
+      genres: genresList,
+      duration: typeof raw.duration === "string" ? raw.duration : "",
+      synopsis: overview,
+      overview,
+      poster_url: posterUrl,
+      poster: posterUrl,
+      rating: Number.isFinite(ratingNum) ? parseFloat(ratingNum.toFixed(1)) : 0,
+      imdb_id: typeof raw.imdb_id === "string" && raw.imdb_id.trim() ? raw.imdb_id.trim() : null,
+      trailer_key: typeof raw.trailer_key === "string" && raw.trailer_key.trim() ? raw.trailer_key.trim() : null,
+      media_type: mediaType
+    };
+  };
+  const parseRoomDeckJson = (deckJson) => {
+    try {
+      const parsed = JSON.parse(deckJson);
+      if (!Array.isArray(parsed)) return [];
+      const out = [];
+      const seen = /* @__PURE__ */ new Set();
+      for (const item of parsed) {
+        const normalized = normalizeRoomDeckItem(item);
+        if (!normalized || seen.has(normalized.id)) continue;
+        seen.add(normalized.id);
+        out.push(normalized);
+      }
+      return out;
+    } catch {
+      return [];
+    }
+  };
+  const interleaveRoomDeck = (watchlistItems, discoveredItems, maxSize = 30) => {
+    const result = [];
+    const seen = /* @__PURE__ */ new Set();
+    let wIdx = 0;
+    let dIdx = 0;
+    const pushUnique = (item) => {
+      if (!item || seen.has(item.id) || result.length >= maxSize) return;
+      seen.add(item.id);
+      result.push(item);
+    };
+    while (result.length < maxSize && (wIdx < watchlistItems.length || dIdx < discoveredItems.length)) {
+      if (wIdx < watchlistItems.length) {
+        pushUnique(watchlistItems[wIdx++]);
+      }
+      if (dIdx < discoveredItems.length) {
+        pushUnique(discoveredItems[dIdx++]);
+      }
+      if (dIdx < discoveredItems.length) {
+        pushUnique(discoveredItems[dIdx++]);
+      }
+    }
+    return result;
+  };
+  const findActiveRoomByCode = async (code) => {
+    const res = await db.select().from(movieNightRooms).where((0, import_drizzle_orm3.and)(import_drizzle_orm3.sql`UPPER(${movieNightRooms.code}) = ${code}`, (0, import_drizzle_orm3.eq)(movieNightRooms.status, "active"))).limit(1);
+    return res[0] ?? null;
+  };
+  const buildRoomStatePayload = async (room, userId, compact) => {
+    const deck = parseRoomDeckJson(room.deckJson);
+    const deckById = new Map(deck.map((m) => [m.id, m]));
+    const [participantsResult, votesResult] = await Promise.all([
+      db.execute(import_drizzle_orm3.sql`
+        SELECT u.id, u.name, u.username, u.avatar_url, rp.joined_at
+        FROM room_participants rp
+        JOIN users u ON rp.user_id = u.id
+        WHERE rp.room_id = ${room.id}
+        ORDER BY rp.joined_at ASC
+      `),
+      db.execute(import_drizzle_orm3.sql`
+        SELECT user_id, movie_id, vote, voted_at
+        FROM room_votes
+        WHERE room_id = ${room.id}
+      `)
+    ]);
+    const participantRows = participantsResult.rows || participantsResult;
+    const voteRows = votesResult.rows || votesResult;
+    const participants = participantRows.map((row) => ({
+      id: String(row.id),
+      name: String(row.name || row.username || "Guest").trim() || "Guest",
+      username: typeof row.username === "string" && row.username.trim() ? row.username.trim() : null,
+      avatarUrl: typeof row.avatar_url === "string" && row.avatar_url.trim() ? row.avatar_url.trim() : null
+    }));
+    const participantIdSet = new Set(participants.map((p) => p.id));
+    const myVotes = {};
+    const voteCounts = {};
+    for (const p of participants) {
+      voteCounts[p.id] = 0;
+    }
+    const yesVotesByMovie = /* @__PURE__ */ new Map();
+    for (const row of voteRows) {
+      const uid = String(row.user_id);
+      const mid = String(row.movie_id);
+      const voteVal = row.vote === "yes" ? "yes" : row.vote === "no" ? "no" : null;
+      if (!voteVal) continue;
+      if (uid === userId) {
+        myVotes[mid] = voteVal;
+      }
+      if (!participantIdSet.has(uid)) continue;
+      voteCounts[uid] = (voteCounts[uid] ?? 0) + 1;
+      if (voteVal === "yes") {
+        const votedMs = row.voted_at ? new Date(row.voted_at).getTime() : Date.now();
+        const safeMs = Number.isFinite(votedMs) ? votedMs : Date.now();
+        const entry = yesVotesByMovie.get(mid) ?? { users: /* @__PURE__ */ new Set(), latestAtMs: 0 };
+        entry.users.add(uid);
+        if (safeMs > entry.latestAtMs) {
+          entry.latestAtMs = safeMs;
+        }
+        yesVotesByMovie.set(mid, entry);
+      }
+    }
+    const matches = [];
+    if (participants.length >= 2) {
+      for (const [movieId, entry] of yesVotesByMovie.entries()) {
+        if (entry.users.size === participants.length) {
+          const movie = deckById.get(movieId);
+          if (!movie) continue;
+          matches.push({
+            movieId,
+            movie,
+            matchedAt: new Date(entry.latestAtMs || Date.now()).toISOString(),
+            yesUserIds: participants.map((p) => p.id)
+          });
+        }
+      }
+      matches.sort((a, b) => new Date(b.matchedAt).getTime() - new Date(a.matchedAt).getTime());
+    }
+    return {
+      room: {
+        id: room.id,
+        code: room.code,
+        hostId: room.hostId,
+        mediaType: room.mediaType === "tv" ? "tv" : "movie",
+        status: room.status,
+        createdAt: room.createdAt instanceof Date ? room.createdAt.toISOString() : new Date(room.createdAt).toISOString()
+      },
+      participants,
+      ...compact ? {} : { deck },
+      myVotes,
+      matches,
+      voteCounts
+    };
+  };
+  app2.post("/api/rooms", requireAuth, async (req, res) => {
+    const userId = req.user.uid;
+    const body = req.body ?? {};
+    const mediaType = body.mediaType === "tv" ? "tv" : "movie";
+    const genreMap = mediaType === "tv" ? TV_GENRES : GENRES;
+    const genres = Array.isArray(body.genres) ? Array.from(
+      new Set(
+        body.genres.map((g) => Number(g)).filter((id) => Number.isInteger(id) && Boolean(genreMap[id]))
+      )
+    ) : [];
+    const rawEra = typeof body.era === "string" ? body.era.trim().toLowerCase() : typeof body.decade === "string" ? body.decade.trim().toLowerCase() : "";
+    const normalizedEra = ROOM_DECADE_ALIASES[rawEra] ?? rawEra;
+    const era = ROOM_VALID_DECADES.has(normalizedEra) ? normalizedEra : void 0;
+    const parsedMinRating = typeof body.minRating === "number" ? body.minRating : typeof body.minRating === "string" ? parseFloat(body.minRating) : NaN;
+    const minRating = Number.isFinite(parsedMinRating) && parsedMinRating > 0 && parsedMinRating <= 10 ? parsedMinRating : void 0;
+    const includeWatchlist = Boolean(body.includeWatchlist);
+    const TARGET_DECK_SIZE = 28;
+    try {
+      let watchlistItems = [];
+      const excludeIds = /* @__PURE__ */ new Set();
+      if (includeWatchlist) {
+        const wlResult = await db.execute(import_drizzle_orm3.sql`
+          SELECT
+            m.id,
+            m.title,
+            m.year,
+            m.genre,
+            m.duration,
+            m.synopsis,
+            m.poster_url,
+            m.rating,
+            m.imdb_id,
+            m.trailer_key,
+            m.media_type
+          FROM swipes s
+          JOIN movies m ON s.movie_id = m.id
+          WHERE s.user_id = ${userId}
+            AND s.action = 'Watchlist'
+            AND m.media_type = ${mediaType}
+            AND m.poster_url IS NOT NULL
+            AND m.poster_url != ''
+            AND m.poster_url LIKE 'http%'
+          ORDER BY s.timestamp DESC
+          LIMIT 60
+        `);
+        const wlRows = wlResult.rows || wlResult;
+        const selectedGenreNames = new Set(
+          genres.map((gid) => genreMap[gid]?.toLowerCase()).filter(Boolean)
+        );
+        for (const row of wlRows) {
+          if (watchlistItems.length >= 10) break;
+          const normalized = normalizeRoomDeckItem(row);
+          if (!normalized || excludeIds.has(normalized.id)) continue;
+          if (era && !matchesEraYear(normalized.year, era)) continue;
+          if (minRating !== void 0 && normalized.rating < minRating) continue;
+          if (selectedGenreNames.size > 0) {
+            const itemGenresLower = normalized.genres.map((g) => g.toLowerCase());
+            const hasGenreMatch = itemGenresLower.some((g) => selectedGenreNames.has(g));
+            if (!hasGenreMatch) continue;
+          }
+          excludeIds.add(normalized.id);
+          watchlistItems.push(normalized);
+        }
+      }
+      const discoverTarget = Math.max(TARGET_DECK_SIZE - watchlistItems.length, 18);
+      const discoveredItems = await fetchRoomDiscoverDeck(
+        mediaType,
+        {
+          ...genres.length > 0 ? { genres } : {},
+          ...era ? { decade: era } : {},
+          ...minRating !== void 0 ? { minRating } : {}
+        },
+        discoverTarget,
+        excludeIds
+      );
+      const deck = includeWatchlist ? interleaveRoomDeck(watchlistItems, discoveredItems, 30) : discoveredItems.slice(0, 30);
+      if (deck.length === 0) {
+        return res.status(400).json({
+          error: "No titles matched those filters. Try widening your genres or era."
+        });
+      }
+      const filtersPayload = genres.length > 0 || era || minRating !== void 0 || includeWatchlist ? JSON.stringify({
+        ...genres.length > 0 ? { genres } : {},
+        ...era ? { era } : {},
+        ...minRating !== void 0 ? { minRating } : {},
+        includeWatchlist
+      }) : null;
+      const roomId = (0, import_crypto.randomUUID)();
+      const createdAt = /* @__PURE__ */ new Date();
+      let code = "";
+      let inserted = false;
+      for (let attempt = 0; attempt < 8; attempt++) {
+        code = generateRoomCode();
+        try {
+          await db.insert(movieNightRooms).values({
+            id: roomId,
+            code,
+            hostId: userId,
+            mediaType,
+            filtersJson: filtersPayload,
+            deckJson: JSON.stringify(deck),
+            status: "active",
+            createdAt
+          });
+          inserted = true;
+          break;
+        } catch (err) {
+          if (err?.code === "23505" || err?.cause?.code === "23505") {
+            continue;
+          }
+          throw err;
+        }
+      }
+      if (!inserted || !code) {
+        return res.status(500).json({ error: "Could not allocate a unique room code. Please retry." });
+      }
+      await db.insert(roomParticipants).values({ roomId, userId, joinedAt: createdAt }).onConflictDoNothing();
+      const hostRow = (await db.select({
+        id: users.id,
+        name: users.name,
+        username: users.username,
+        avatarUrl: users.avatarUrl
+      }).from(users).where((0, import_drizzle_orm3.eq)(users.id, userId)).limit(1))[0];
+      const participants = [
+        {
+          id: userId,
+          name: String(hostRow?.name || hostRow?.username || "Host").trim() || "Host",
+          username: hostRow?.username || null,
+          avatarUrl: hostRow?.avatarUrl || null
+        }
+      ];
+      return res.status(201).json({
+        code,
+        roomId,
+        mediaType,
+        room: {
+          id: roomId,
+          code,
+          hostId: userId,
+          mediaType,
+          status: "active",
+          createdAt: createdAt.toISOString()
+        },
+        deck,
+        participants,
+        myVotes: {},
+        matches: [],
+        voteCounts: { [userId]: 0 }
+      });
+    } catch (error) {
+      console.error("Create room error", error);
+      if (isTransientDbError(error)) {
+        return res.status(503).json({ error: "Database temporarily unavailable, please retry." });
+      }
+      return res.status(500).json({ error: "Internal server error" });
+    }
+  });
+  app2.post("/api/rooms/:code/join", requireAuth, async (req, res) => {
+    const userId = req.user.uid;
+    const code = sanitizeRoomCode(req.params.code);
+    if (!code) {
+      return res.status(404).json({ error: "Room not found or no longer active." });
+    }
+    try {
+      const room = await findActiveRoomByCode(code);
+      if (!room) {
+        return res.status(404).json({ error: "Room not found or no longer active." });
+      }
+      await db.insert(roomParticipants).values({ roomId: room.id, userId, joinedAt: /* @__PURE__ */ new Date() }).onConflictDoNothing();
+      const payload = await buildRoomStatePayload(room, userId, false);
+      return res.json(payload);
+    } catch (error) {
+      console.error("Join room error", error);
+      if (isTransientDbError(error)) {
+        return res.status(503).json({ error: "Database temporarily unavailable, please retry." });
+      }
+      return res.status(500).json({ error: "Internal server error" });
+    }
+  });
+  app2.get("/api/rooms/:code/state", requireAuth, async (req, res) => {
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+    res.setHeader("Pragma", "no-cache");
+    res.setHeader("Expires", "0");
+    const userId = req.user.uid;
+    const code = sanitizeRoomCode(req.params.code);
+    if (!code) {
+      return res.status(404).json({ error: "Room not found or no longer active." });
+    }
+    const compact = req.query.compact === "1" || req.query.compact === "true";
+    try {
+      const room = await findActiveRoomByCode(code);
+      if (!room) {
+        return res.status(404).json({ error: "Room not found or no longer active." });
+      }
+      await db.insert(roomParticipants).values({ roomId: room.id, userId, joinedAt: /* @__PURE__ */ new Date() }).onConflictDoNothing();
+      const payload = await buildRoomStatePayload(room, userId, compact);
+      return res.json(payload);
+    } catch (error) {
+      console.error("Get room state error", error);
+      if (isTransientDbError(error)) {
+        return res.status(503).json({ error: "Database temporarily unavailable, please retry." });
+      }
+      return res.status(500).json({ error: "Internal server error" });
+    }
+  });
+  app2.post("/api/rooms/:code/vote", requireAuth, async (req, res) => {
+    const userId = req.user.uid;
+    const code = sanitizeRoomCode(req.params.code);
+    const normalizedMovieId = typeof req.body?.movieId === "string" ? req.body.movieId.trim() : "";
+    const vote = req.body?.vote === "yes" ? "yes" : req.body?.vote === "no" ? "no" : null;
+    if (!code) {
+      return res.status(404).json({ error: "Room not found or no longer active." });
+    }
+    if (!normalizedMovieId || !vote) {
+      return res.status(400).json({ error: "movieId and vote ('yes' | 'no') are required." });
+    }
+    try {
+      const room = await findActiveRoomByCode(code);
+      if (!room) {
+        return res.status(404).json({ error: "Room not found or no longer active." });
+      }
+      await db.insert(roomParticipants).values({ roomId: room.id, userId, joinedAt: /* @__PURE__ */ new Date() }).onConflictDoNothing();
+      const now = /* @__PURE__ */ new Date();
+      await db.insert(roomVotes).values({
+        roomId: room.id,
+        userId,
+        movieId: normalizedMovieId,
+        vote,
+        votedAt: now
+      }).onConflictDoUpdate({
+        target: [roomVotes.roomId, roomVotes.userId, roomVotes.movieId],
+        set: { vote, votedAt: now }
+      });
+      const state = await buildRoomStatePayload(room, userId, true);
+      const matchedEntry = vote === "yes" ? state.matches.find((m) => m.movieId === normalizedMovieId) : void 0;
+      return res.json({
+        success: true,
+        isMatch: Boolean(matchedEntry),
+        ...matchedEntry ? { matchedMovie: matchedEntry.movie } : {},
+        matches: state.matches,
+        voteCounts: state.voteCounts
+      });
+    } catch (error) {
+      console.error("Room vote error", error);
+      if (isTransientDbError(error)) {
+        return res.status(503).json({ error: "Database temporarily unavailable, please retry." });
+      }
+      return res.status(500).json({ error: "Internal server error" });
+    }
+  });
+  app2.post("/api/rooms/:code/leave", requireAuth, async (req, res) => {
+    const userId = req.user.uid;
+    const code = sanitizeRoomCode(req.params.code);
+    if (!code) {
+      return res.status(404).json({ error: "Room not found" });
+    }
+    try {
+      const room = (await db.select({ id: movieNightRooms.id, status: movieNightRooms.status }).from(movieNightRooms).where(import_drizzle_orm3.sql`UPPER(${movieNightRooms.code}) = ${code}`).limit(1))[0];
+      if (!room) {
+        return res.status(404).json({ error: "Room not found" });
+      }
+      await db.delete(roomParticipants).where((0, import_drizzle_orm3.and)((0, import_drizzle_orm3.eq)(roomParticipants.roomId, room.id), (0, import_drizzle_orm3.eq)(roomParticipants.userId, userId)));
+      const countRes = await db.execute(import_drizzle_orm3.sql`
+        SELECT COUNT(*)::int AS remaining
+        FROM room_participants
+        WHERE room_id = ${room.id}
+      `);
+      const remaining = Number((countRes.rows || countRes)[0]?.remaining ?? 0);
+      if (remaining === 0 && room.status !== "closed") {
+        await db.update(movieNightRooms).set({ status: "closed" }).where((0, import_drizzle_orm3.eq)(movieNightRooms.id, room.id));
+      }
+      return res.json({ success: true, closed: remaining === 0 });
+    } catch (error) {
+      console.error("Leave room error", error);
+      if (isTransientDbError(error)) {
+        return res.status(503).json({ error: "Database temporarily unavailable, please retry." });
+      }
+      return res.status(500).json({ error: "Internal server error" });
     }
   });
   return app2;

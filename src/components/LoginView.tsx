@@ -3,6 +3,7 @@ import { motion } from "motion/react";
 import { Eye, EyeOff } from "lucide-react";
 import { loginWithGoogle } from "../lib/firebase.ts";
 import LogoAnimation from "./LogoAnimation";
+import MovieNightIcon from "./MovieNightIcon";
 
 function PosterColumn({
   posters,
@@ -44,7 +45,11 @@ function PosterColumn({
   );
 }
 
-export default function LoginView() {
+export default function LoginView({
+  pendingRoomCode = null,
+}: {
+  pendingRoomCode?: string | null;
+}) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [isRegister, setIsRegister] = useState(false);
@@ -211,6 +216,22 @@ export default function LoginView() {
           <div className="lg:hidden mb-10">
             <LogoAnimation trigger={0} />
           </div>
+
+          {/* Contextual Movie Night Invite Banner */}
+          {pendingRoomCode && (
+            <div
+              role="status"
+              className="mb-6 rounded-[12px] bg-[#141313] border border-white/10 px-3.5 py-3 flex items-start gap-2.5 text-xs text-white/80 leading-relaxed"
+            >
+              <MovieNightIcon className="w-4 h-4 text-[#F5C518] shrink-0 mt-0.5" />
+              <span>
+                Sign in or create a guest account to join Movie Night room{" "}
+                <strong className="font-mono font-semibold text-white tracking-wider">
+                  {pendingRoomCode}
+                </strong>
+              </span>
+            </div>
+          )}
 
           {/* Crisp Left-Aligned Header */}
           <div className="mb-7">

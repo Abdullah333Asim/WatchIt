@@ -37,6 +37,10 @@
       "destination": "/api/index.js"
     },
     {
+      "source": "/room/(.*)",
+      "destination": "/index.html"
+    },
+    {
       "source": "/((?!api/|manifest\\.webmanifest$|sw\\.js$|registerSW\\.js$|workbox-[^/]+\\.js$|.*\\.(?:js|css|png|jpg|jpeg|svg|ico|webp|woff2?|json|webmanifest|xml|txt)$).*)",
       "destination": "/index.html"
     }

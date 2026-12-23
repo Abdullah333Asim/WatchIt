@@ -1,6 +1,6 @@
 import { db } from "../src/db/index";
 import { movies } from "../src/db/schema";
-import { sql } from "drizzle-orm";
+import { sql, inArray } from "drizzle-orm";
 
 const TMDB_API_KEY = process.env.TMDB_API_KEY;
 const TMDB_BASE_URL = 'https://api.themoviedb.org/3';
@@ -1297,4 +1297,249 @@ export async function enrichChatMovies(refs: ChatMovieRef[]): Promise<SearchTMDB
   }
 
   return enriched;
+}
+
+export interface RoomDeckMovie {
+  id: string;
+  title: string;
+  year: number;
+  genre: string;
+  genres: string[];
+  duration: string;
+  synopsis: string;
+  overview: string;
+  poster_url: string;
+  poster: string;
+  rating: number;
+  imdb_id: string | null;
+  trailer_key: string | null;
+  media_type: MediaType;
+}
+
+function shuffleInPlace<T>(items: T[]): T[] {
+  for (let i = items.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [items[i], items[j]] = [items[j], items[i]];
+  }
+  return items;
+}
+
+export async function fetchRoomDiscoverDeck(
+  mediaType: MediaType,
+  filters: {
+    genres?: number[];
+    decade?: DiscoverDecade;
+    minRating?: number;
+  },
+  targetCount: number = 28,
+  excludeIds: Set<string> = new Set()
+): Promise<RoomDeckMovie[]> {
+  const safeTarget = Math.max(1, Math.min(30, Math.floor(targetCount)));
+  const genreMap = mediaType === 'tv' ? TV_GENRES : GENRES;
+  const explicitGenres = (filters.genres || []).filter(
+    (id) => Number.isInteger(id) && Boolean(genreMap[id])
+  );
+  const hasFilters = Boolean(
+    explicitGenres.length > 0 ||
+    filters.decade ||
+    (typeof filters.minRating === 'number' && Number.isFinite(filters.minRating) && filters.minRating > 0)
+  );
+
+  const collected: RoomDeckMovie[] = [];
+  const seen = new Set<string>(excludeIds);
+
+  const runDiscoverPass = async (minVotes: number, pagesToFetch: number[]) => {
+    if (!TMDB_API_KEY) return;
+    const baseParams = new URLSearchParams({
+      api_key: TMDB_API_KEY,
+      language: 'en-US',
+      include_adult: 'false',
+      sort_by: 'popularity.desc',
+      'vote_count.gte': String(minVotes),
+    });
+    if (mediaType === 'movie') {
+      baseParams.set('include_video', 'false');
+    }
+    if (explicitGenres.length > 0) {
+      baseParams.set('with_genres', explicitGenres.join('|'));
+    }
+    applyDecadeParams(
+      baseParams,
+      filters.decade,
+      mediaType === 'tv' ? 'first_air_date' : 'primary_release_date'
+    );
+    if (
+      typeof filters.minRating === 'number' &&
+      Number.isFinite(filters.minRating) &&
+      filters.minRating > 0 &&
+      filters.minRating <= 10
+    ) {
+      baseParams.set('vote_average.gte', String(filters.minRating));
+    }
+
+    const endpoint = `${TMDB_BASE_URL}/discover/${mediaType}`;
+
+    for (const p of pagesToFetch) {
+      if (collected.length >= safeTarget + 10) break;
+      const params = new URLSearchParams(baseParams);
+      params.set('page', String(p));
+      try {
+        const res = await fetch(`${endpoint}?${params.toString()}`);
+        if (!res.ok) {
+          console.error(`TMDB room discover ${mediaType} error`, res.status, await res.text());
+          break;
+        }
+        const data = await res.json();
+        const results = Array.isArray(data?.results) ? data.results : [];
+        const totalPages = typeof data?.total_pages === 'number' ? data.total_pages : p;
+
+        for (const item of results) {
+          if (!item?.id || !item.poster_path) continue;
+          const rawTitle =
+            mediaType === 'tv'
+              ? item.name || item.original_name
+              : item.title || item.original_title;
+          const title = typeof rawTitle === 'string' ? rawTitle.trim() : '';
+          if (!title) continue;
+
+          const idStr = mediaType === 'tv' ? `tv-${item.id}` : String(item.id);
+          if (seen.has(idStr)) continue;
+          seen.add(idStr);
+
+          const year = parseYear(
+            mediaType === 'tv' ? item.first_air_date : item.release_date,
+            0
+          );
+          const genresList: string[] = (item.genre_ids || [])
+            .map((gid: number) => genreMap[gid])
+            .filter(Boolean);
+          const posterUrl = `https://image.tmdb.org/t/p/w500${item.poster_path}`;
+          const overview =
+            typeof item.overview === 'string' && item.overview.trim().length > 0
+              ? item.overview.trim()
+              : 'No synopsis available.';
+          const rating = item.vote_average
+            ? parseFloat(Number(item.vote_average).toFixed(1))
+            : 0;
+
+          collected.push({
+            id: idStr,
+            title,
+            year,
+            genre: genresList.join(', ') || 'Unknown',
+            genres: genresList,
+            duration: '',
+            synopsis: overview,
+            overview,
+            poster_url: posterUrl,
+            poster: posterUrl,
+            rating,
+            imdb_id: null,
+            trailer_key: null,
+            media_type: mediaType,
+          });
+        }
+
+        if (p >= totalPages || results.length === 0) {
+          break;
+        }
+      } catch (e) {
+        console.error(`Failed to discover TMDB ${mediaType} for room deck`, e);
+        break;
+      }
+    }
+  };
+
+  if (TMDB_API_KEY) {
+    // When unfiltered, sample page 1 plus a randomized popular page (2-4) so consecutive rooms stay fresh
+    const pages = hasFilters
+      ? [1, 2, 3]
+      : [1, 2 + Math.floor(Math.random() * 3), 2];
+    const uniquePages = Array.from(new Set(pages));
+    await runDiscoverPass(100, uniquePages);
+
+    if (collected.length < Math.min(safeTarget, 15) && hasFilters) {
+      await runDiscoverPass(20, [1, 2]);
+    }
+  } else {
+    // Offline/no-TMDB-key fallback from Neon movies cache
+    try {
+      const fallbackRes = await db.execute(sql`
+        SELECT id, title, year, genre, duration, synopsis, poster_url, rating, imdb_id, trailer_key, media_type
+        FROM movies
+        WHERE media_type = ${mediaType}
+          AND poster_url IS NOT NULL
+          AND poster_url != ''
+          AND poster_url LIKE 'http%'
+        ORDER BY RANDOM()
+        LIMIT ${safeTarget + 10}
+      `);
+      const rows = (fallbackRes.rows || fallbackRes) as any[];
+      for (const row of rows) {
+        const idStr = String(row.id);
+        if (seen.has(idStr) || !row.poster_url) continue;
+        seen.add(idStr);
+        const genresList =
+          typeof row.genre === 'string' && row.genre.trim() && row.genre !== 'Unknown'
+            ? row.genre.split(',').map((g: string) => g.trim()).filter(Boolean)
+            : [];
+        const overview =
+          typeof row.synopsis === 'string' && row.synopsis.trim()
+            ? row.synopsis.trim()
+            : 'No synopsis available.';
+        collected.push({
+          id: idStr,
+          title: String(row.title || '').trim(),
+          year: Number(row.year) || 0,
+          genre: genresList.join(', ') || 'Unknown',
+          genres: genresList,
+          duration: typeof row.duration === 'string' ? row.duration : '',
+          synopsis: overview,
+          overview,
+          poster_url: String(row.poster_url),
+          poster: String(row.poster_url),
+          rating: Number.isFinite(Number(row.rating)) ? parseFloat(Number(row.rating).toFixed(1)) : 0,
+          imdb_id: row.imdb_id || null,
+          trailer_key: row.trailer_key || null,
+          media_type: mediaType,
+        });
+      }
+    } catch (e) {
+      console.error('Fallback room deck query failed', e);
+    }
+  }
+
+  if (collected.length === 0) return [];
+
+  // Lightly shuffle candidate pool so rooms feel fresh, then slice to target size
+  shuffleInPlace(collected);
+  const selected = collected.slice(0, safeTarget);
+
+  // Batch-hydrate cached duration / imdb_id / trailer_key from Neon in a single fast query
+  try {
+    const ids = selected.map((m) => m.id);
+    const cached = await db
+      .select({
+        id: movies.id,
+        duration: movies.duration,
+        imdbId: movies.imdbId,
+        trailerKey: movies.trailerKey,
+      })
+      .from(movies)
+      .where(inArray(movies.id, ids));
+
+    const cachedMap = new Map(cached.map((c) => [c.id, c]));
+    return selected.map((item) => {
+      const hit = cachedMap.get(item.id);
+      if (!hit) return item;
+      return {
+        ...item,
+        duration: hit.duration || item.duration,
+        imdb_id: hit.imdbId || item.imdb_id,
+        trailer_key: hit.trailerKey || item.trailer_key,
+      };
+    });
+  } catch (_) {
+    return selected;
+  }
 }
