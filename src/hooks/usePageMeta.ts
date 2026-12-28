@@ -9,9 +9,9 @@ interface OverrideEntry extends PageMetaEntry {
   id: symbol;
 }
 
-const DEFAULT_TITLE = "WatchIt";
-const DEFAULT_DESCRIPTION =
-  "Discover your next favorite movie or TV show with WatchIt. Personalized swipe lists, watchlists, and AI-curated recommendations.";
+export const DEFAULT_TITLE = "WatchIt | AI Movie & TV Discovery";
+export const DEFAULT_DESCRIPTION =
+  "WatchIt is an AI-powered movie and TV discovery app. Swipe through curated picks, chat with an AI cinema assistant, track watchlists, and match with friends on Movie Night.";
 
 let baseMeta: PageMetaEntry = {
   title: DEFAULT_TITLE,

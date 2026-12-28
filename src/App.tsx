@@ -8,7 +8,7 @@ import MovieNightIcon from "./components/MovieNightIcon";
 import LoginView from "./components/LoginView";
 import SplashAnimation from "./components/SplashAnimation";
 import LogoAnimation from "./components/LogoAnimation";
-import { usePageMeta } from "./hooks/usePageMeta";
+import { usePageMeta, DEFAULT_TITLE, DEFAULT_DESCRIPTION } from "./hooks/usePageMeta";
 import {
   PENDING_ROOM_STORAGE_KEY,
   parseRoomCodeFromPath,
@@ -351,16 +351,10 @@ function MainAppShell({
 
   // Dynamic SPA document title & meta description per active view
   const pageMeta = (() => {
-    if (isAuthLoading) {
+    if (isAuthLoading || !isAuthenticated) {
       return {
-        title: "WatchIt",
-        description: "Discover your next favorite movie or TV show with WatchIt. Personalized swipe lists, watchlists, and AI-curated recommendations."
-      };
-    }
-    if (!isAuthenticated) {
-      return {
-        title: "WatchIt | Sign In",
-        description: "Sign in to WatchIt to swipe through movies and TV shows, build your watchlist, and get personalized AI recommendations."
+        title: DEFAULT_TITLE,
+        description: DEFAULT_DESCRIPTION
       };
     }
     switch (activeTab) {
