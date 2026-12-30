@@ -1827,6 +1827,11 @@ function createApp() {
     maxRequests: 10,
     keyPrefix: "room-create"
   });
+  const swipeSyncRateLimit = createRateLimiter({
+    windowMs: 5 * 60 * 1e3,
+    maxRequests: 15,
+    keyPrefix: "swipe-sync"
+  });
   const PUBLIC_TMDB_CACHE_CONTROL = "public, s-maxage=3600, stale-while-revalidate=86400";
   const ALLOWED_SWIPE_ACTIONS = /* @__PURE__ */ new Set(["Watched", "Watchlist", "Pass", "Not Interested"]);
   app2.get("/api/health", async (_req, res) => {
@@ -2080,11 +2085,19 @@ function createApp() {
       res.status(500).json({ error: "Internal server error" });
     }
   });
-  app2.get("/api/movies", requireAuth, async (req, res) => {
-    const userId = req.user.uid;
+  app2.get("/api/movies", optionalAuth, async (req, res) => {
+    const userId = req.user?.uid || null;
+    res.setHeader("Cache-Control", userId ? "private, no-store" : "no-store");
     const page = parseInt(req.query.page) || 1;
     const rawMediaType = typeof req.query.mediaType === "string" ? req.query.mediaType.trim().toLowerCase() : "movie";
     const mediaType = rawMediaType === "tv" ? "tv" : "movie";
+    const rawExclude = !userId && typeof req.query.exclude === "string" ? req.query.exclude.trim() : "";
+    const guestExcludedList = rawExclude ? Array.from(
+      new Set(
+        rawExclude.split(",").map((id) => id.trim()).filter((id) => /^(?:tv-)?\d+$/.test(id))
+      )
+    ).slice(0, 200) : [];
+    const guestExcludedSet = new Set(guestExcludedList);
     const VALID_DECADES = /* @__PURE__ */ new Set([
       "2020s",
       "2010s",
@@ -2119,16 +2132,21 @@ function createApp() {
     );
     try {
       if (hasFilters) {
-        const excludedResult = await db.execute(import_drizzle_orm3.sql`
-          SELECT movie_id FROM swipes
-          WHERE user_id = ${userId}
-          AND (
-            action IN ('Watched', 'Watchlist', 'Not Interested')
-            OR (action IN ('Pass', 'Not Watched') AND timestamp > NOW() - INTERVAL '7 days')
-          )
-        `);
-        const excludedRows = excludedResult.rows || excludedResult;
-        const excludedIds = new Set(excludedRows.map((r) => String(r.movie_id)));
+        let excludedIds;
+        if (userId) {
+          const excludedResult = await db.execute(import_drizzle_orm3.sql`
+            SELECT movie_id FROM swipes
+            WHERE user_id = ${userId}
+            AND (
+              action IN ('Watched', 'Watchlist', 'Not Interested')
+              OR (action IN ('Pass', 'Not Watched') AND timestamp > NOW() - INTERVAL '7 days')
+            )
+          `);
+          const excludedRows = excludedResult.rows || excludedResult;
+          excludedIds = new Set(excludedRows.map((r) => String(r.movie_id)));
+        } else {
+          excludedIds = guestExcludedSet;
+        }
         const filters = {
           ...genres.length > 0 ? { genres } : {},
           ...decade ? { decade } : {},
@@ -2143,6 +2161,36 @@ function createApp() {
         await loadPopularTvShows(page);
       } else {
         await loadPopularMovies(page);
+      }
+      if (!userId) {
+        const queryGuestPopular = async () => {
+          const result = guestExcludedList.length > 0 ? await db.execute(import_drizzle_orm3.sql`
+                  SELECT * FROM movies
+                  WHERE media_type = ${mediaType}
+                  AND id NOT IN (${import_drizzle_orm3.sql.join(guestExcludedList.map((id) => import_drizzle_orm3.sql`${id}`), import_drizzle_orm3.sql`, `)})
+                  ORDER BY RANDOM()
+                  LIMIT 10
+                `) : await db.execute(import_drizzle_orm3.sql`
+                  SELECT * FROM movies
+                  WHERE media_type = ${mediaType}
+                  ORDER BY RANDOM()
+                  LIMIT 10
+                `);
+          return result.rows || result;
+        };
+        let rows2 = await queryGuestPopular();
+        if (rows2.length < 10) {
+          for (let p = page + 1; p <= page + 3; p++) {
+            if (mediaType === "tv") {
+              await loadPopularTvShows(p);
+            } else {
+              await loadPopularMovies(p);
+            }
+            rows2 = await queryGuestPopular();
+            if (rows2.length >= 10) break;
+          }
+        }
+        return res.json(rows2);
       }
       let moviesResult = await db.execute(import_drizzle_orm3.sql`
         SELECT * FROM movies 
@@ -2238,8 +2286,9 @@ function createApp() {
     }
     return { valid: false, value: null, provided: true };
   };
-  app2.get("/api/search", requireAuth, async (req, res) => {
-    const userId = req.user.uid;
+  app2.get("/api/search", optionalAuth, async (req, res) => {
+    const userId = req.user?.uid || null;
+    res.setHeader("Cache-Control", userId ? "private, no-store" : "no-store");
     const rawQuery = typeof req.query.q === "string" ? req.query.q.trim() : "";
     const rawType = typeof req.query.type === "string" ? req.query.type.trim().toLowerCase() : "all";
     const searchType = rawType === "movie" || rawType === "tv" ? rawType : "all";
@@ -2253,7 +2302,7 @@ function createApp() {
       }
       const movieIds = tmdbResults.map((m) => m.id);
       const [userSwipes, storedMovies] = await Promise.all([
-        db.select({ movieId: swipes.movieId, action: swipes.action, sentiment: swipes.sentiment }).from(swipes).where((0, import_drizzle_orm3.and)((0, import_drizzle_orm3.eq)(swipes.userId, userId), (0, import_drizzle_orm3.inArray)(swipes.movieId, movieIds))),
+        userId ? db.select({ movieId: swipes.movieId, action: swipes.action, sentiment: swipes.sentiment }).from(swipes).where((0, import_drizzle_orm3.and)((0, import_drizzle_orm3.eq)(swipes.userId, userId), (0, import_drizzle_orm3.inArray)(swipes.movieId, movieIds))) : Promise.resolve([]),
         db.select({
           id: movies.id,
           duration: movies.duration,
@@ -2295,6 +2344,99 @@ function createApp() {
       return res.json({ results });
     } catch (error) {
       console.error("Search movies error", error);
+      return res.status(500).json({ error: "Internal server error" });
+    }
+  });
+  app2.post("/api/swipe/sync", requireAuth, swipeSyncRateLimit, async (req, res) => {
+    const userId = req.user.uid;
+    const rawItems = req.body?.items;
+    if (!Array.isArray(rawItems)) {
+      return res.status(400).json({ error: "items must be an array" });
+    }
+    if (rawItems.length === 0) {
+      return res.json({ success: true, synced: 0, skipped: 0 });
+    }
+    const dedupedByMovieId = /* @__PURE__ */ new Map();
+    for (const raw of rawItems.slice(0, 500)) {
+      if (!raw || typeof raw !== "object") continue;
+      const movieId = String(raw.movieId ?? "").trim();
+      if (!movieId || movieId.length > 64) continue;
+      let action = typeof raw.action === "string" ? raw.action.trim() : "";
+      if (action === "Not Watched") action = "Pass";
+      if (!ALLOWED_SWIPE_ACTIONS.has(action)) continue;
+      const parsedSentiment = parseSentimentInput(raw.sentiment);
+      const sentiment = action === "Watched" && parsedSentiment.valid ? parsedSentiment.value : null;
+      let timestamp2 = /* @__PURE__ */ new Date();
+      if (typeof raw.timestamp === "string" || typeof raw.timestamp === "number") {
+        const parsedDate = new Date(raw.timestamp);
+        if (!Number.isNaN(parsedDate.getTime()) && parsedDate.getTime() <= Date.now() + 6e4) {
+          timestamp2 = parsedDate;
+        }
+      }
+      const prev = dedupedByMovieId.get(movieId);
+      if (!prev || timestamp2.getTime() >= prev.timestamp.getTime()) {
+        dedupedByMovieId.set(movieId, {
+          movieId,
+          action,
+          sentiment,
+          timestamp: timestamp2,
+          movie: raw.movie && typeof raw.movie === "object" ? raw.movie : void 0
+        });
+      }
+    }
+    const candidates = Array.from(dedupedByMovieId.values());
+    if (candidates.length === 0) {
+      return res.json({ success: true, synced: 0, skipped: 0 });
+    }
+    try {
+      const candidateIds = candidates.map((c) => c.movieId);
+      const existingSwipes = await db.select({ movieId: swipes.movieId }).from(swipes).where((0, import_drizzle_orm3.and)((0, import_drizzle_orm3.eq)(swipes.userId, userId), (0, import_drizzle_orm3.inArray)(swipes.movieId, candidateIds)));
+      const existingIds = new Set(existingSwipes.map((r) => r.movieId));
+      const toInsert = candidates.filter((c) => !existingIds.has(c.movieId));
+      const skipped = candidates.length - toInsert.length;
+      if (toInsert.length === 0) {
+        return res.json({ success: true, synced: 0, skipped });
+      }
+      const readyToInsert = [];
+      const CHUNK_SIZE = 6;
+      for (let i = 0; i < toInsert.length; i += CHUNK_SIZE) {
+        const chunk = toInsert.slice(i, i + CHUNK_SIZE);
+        const results = await Promise.all(
+          chunk.map(async (item) => {
+            try {
+              const ok = await ensureMovieInDb(item.movieId, item.movie);
+              return ok ? item : null;
+            } catch {
+              return null;
+            }
+          })
+        );
+        for (const item of results) {
+          if (item) readyToInsert.push(item);
+        }
+      }
+      if (readyToInsert.length === 0) {
+        return res.json({ success: true, synced: 0, skipped: candidates.length });
+      }
+      const inserted = await db.insert(swipes).values(
+        readyToInsert.map((item) => ({
+          userId,
+          movieId: item.movieId,
+          action: item.action,
+          sentiment: item.sentiment,
+          timestamp: item.timestamp
+        }))
+      ).onConflictDoNothing().returning({ movieId: swipes.movieId });
+      return res.json({
+        success: true,
+        synced: inserted.length,
+        skipped: candidates.length - inserted.length
+      });
+    } catch (error) {
+      console.error("Sync guest swipes error", error);
+      if (isTransientDbError(error)) {
+        return res.status(503).json({ error: "Database temporarily unavailable, please retry." });
+      }
       return res.status(500).json({ error: "Internal server error" });
     }
   });

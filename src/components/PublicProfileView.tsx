@@ -71,6 +71,7 @@ interface PublicProfileViewProps {
   isAuthenticated: boolean;
   isAuthLoading: boolean;
   onNavigateHome: () => void;
+  onOpenSignIn?: () => void;
 }
 
 function getInitial(name: string): string {
@@ -85,6 +86,7 @@ export default function PublicProfileView({
   isAuthenticated,
   isAuthLoading,
   onNavigateHome,
+  onOpenSignIn,
 }: PublicProfileViewProps) {
   const [data, setData] = useState<PublicProfilePayload | null>(null);
   const [loading, setLoading] = useState(true);
@@ -430,7 +432,7 @@ export default function PublicProfileView({
           ) : (
             <button
               type="button"
-              onClick={onNavigateHome}
+              onClick={onOpenSignIn || onNavigateHome}
               className="px-4 py-1.5 rounded-full text-xs font-semibold bg-white hover:bg-white/90 text-black transition-colors cursor-pointer active:scale-95 focus-visible:outline-2 focus-visible:outline-white/70 focus-visible:outline-offset-2"
             >
               Sign In

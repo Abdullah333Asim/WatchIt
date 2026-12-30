@@ -27,6 +27,12 @@ body {
   min-height: 100dvh;
 }
 
+/* Hide browser-native Edge/IE password reveal and clear icons so only custom toggle renders */
+input[type="password"]::-ms-reveal,
+input[type="password"]::-ms-clear {
+  display: none;
+}
+
 /* Global WatchIt thin dark scrollbar (no native arrows) */
 html::-webkit-scrollbar,
 body::-webkit-scrollbar,
@@ -267,6 +273,69 @@ dialog.watchit-dialog[open]:where(:not([data-closing])) {
   dialog.watchit-dialog,
   dialog.watchit-dialog::backdrop {
     transition-duration: 0.08s;
+  }
+}
+
+/* Native <dialog> modal for Sign In (smooth backdrop blur + subtle scale/fade) */
+dialog.signin-dialog {
+  opacity: 0;
+  transition-property: opacity, transform, display, overlay;
+  transition-duration: 0.2s;
+  transition-timing-function: cubic-bezier(0.16, 1, 0.3, 1);
+  transition-behavior: allow-discrete;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  dialog.signin-dialog {
+    transform: translateY(10px) scale(0.98);
+  }
+}
+
+dialog.signin-dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog.signin-dialog::backdrop {
+  background-color: rgb(0 0 0 / 0);
+  backdrop-filter: blur(0px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+  transition-property: background-color, backdrop-filter, display, overlay;
+  transition-duration: 0.2s;
+  transition-timing-function: ease-out;
+  transition-behavior: allow-discrete;
+}
+
+dialog.signin-dialog[open]:where(:not([data-closing])) {
+  opacity: 1;
+
+  @starting-style {
+    opacity: 0;
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    transform: translateY(0) scale(1);
+
+    @starting-style {
+      transform: translateY(10px) scale(0.98);
+    }
+  }
+
+  &::backdrop {
+    background-color: rgb(0 0 0 / 0.72);
+    backdrop-filter: blur(6px);
+
+    @starting-style {
+      background-color: rgb(0 0 0 / 0);
+      backdrop-filter: blur(0px);
+    }
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  dialog.signin-dialog,
+  dialog.signin-dialog::backdrop {
+    transition-duration: 0.1s;
   }
 }
 

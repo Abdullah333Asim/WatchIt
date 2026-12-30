@@ -1,5 +1,5 @@
 import { useState, useEffect } from "react";
-import { fetchWithUser } from "../lib/api";
+import { fetchOptionalAuth } from "../lib/api";
 
 export interface WatchProviderItem {
   provider_id: number;
@@ -89,7 +89,7 @@ export default function WatchProviders({ movieId, compact = false, monochrome = 
       }
     }
 
-    fetchWithUser(url)
+    fetchOptionalAuth(url)
       .then((res) => (res.ok ? res.json() : null))
       .then((payload: ProviderData | null) => {
         if (cancelled) return;

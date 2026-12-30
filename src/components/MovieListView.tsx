@@ -3,10 +3,16 @@ import { motion, AnimatePresence } from "motion/react";
 import { Filter, Star, ChevronDown, X, Search, RotateCcw, Play, Heart, ExternalLink, Film, Loader2, Check, Bookmark, Trash2 } from "lucide-react";
 import {
   fetchWithUser,
+  fetchOptionalAuth,
   enqueueSwipeMutation,
   getLatestSwipeMutationSeq,
   setLastSwipeOutcome,
 } from "../lib/api";
+import {
+  getGuestProfilePayload,
+  removeGuestSwipe,
+  updateGuestSwipeAction,
+} from "../lib/guestStore";
 import { isTvMedia, getMediaType, getTmdbWebUrl, type MediaType, type MediaFilter } from "../lib/media";
 import { usePageMetaOverride } from "../hooks/usePageMeta";
 import WatchProviders from "./WatchProviders";
@@ -34,7 +40,19 @@ interface Movie {
   media_type?: MediaType;
 }
 
-export default function MovieListView({ listType, onBack }: { listType: 'Watched' | 'Watchlist' | 'Pass', onBack: () => void }) {
+export default function MovieListView({
+  listType,
+  onBack,
+  isAuthenticated = false,
+  isAuthLoading = false,
+  isSyncingGuest = false,
+}: {
+  listType: 'Watched' | 'Watchlist' | 'Pass';
+  onBack: () => void;
+  isAuthenticated?: boolean;
+  isAuthLoading?: boolean;
+  isSyncingGuest?: boolean;
+}) {
   const [movies, setMovies] = useState<Movie[]>([]);
   const [loading, setLoading] = useState(true);
   const [showMobileFilters, setShowMobileFilters] = useState(false);
@@ -60,7 +78,7 @@ export default function MovieListView({ listType, onBack }: { listType: 'Watched
       setIsTrailerLoading(false);
     } else {
       setIsTrailerLoading(true);
-      fetchWithUser(`/api/movies/${selectedMovie.id}/trailer`)
+      fetchOptionalAuth(`/api/movies/${selectedMovie.id}/trailer`)
         .then(res => res.ok ? res.json() : { trailer_key: null })
         .then(data => {
           setCurrentTrailerKey(data?.trailer_key || null);
@@ -97,7 +115,7 @@ export default function MovieListView({ listType, onBack }: { listType: 'Watched
     setIsCastLoading(true);
 
     // 1. Fetch credits from TMDB endpoint (returns cast, runtime, overview)
-    fetchWithUser(`/api/movies/${selectedMovie.id}/credits`)
+    fetchOptionalAuth(`/api/movies/${selectedMovie.id}/credits`)
       .then(res => res.ok ? res.json() : null)
       .then(data => {
         if (data) {
@@ -121,7 +139,7 @@ export default function MovieListView({ listType, onBack }: { listType: 'Watched
 
     // 2. Fallback: if selectedMovie is missing synopsis, query direct movie endpoint
     if (!selectedMovie.synopsis || selectedMovie.synopsis === 'No synopsis available.') {
-      fetchWithUser(`/api/movies/${selectedMovie.id}`)
+      fetchOptionalAuth(`/api/movies/${selectedMovie.id}`)
         .then(res => res.ok ? res.json() : null)
         .then(dbMovie => {
           if (dbMovie) {
@@ -192,6 +210,18 @@ export default function MovieListView({ listType, onBack }: { listType: 'Watched
   const [searchQuery, setSearchQuery] = useState('');
 
   const fetchList = useCallback(() => {
+    if (isAuthLoading || isSyncingGuest) {
+      setLoading(true);
+      return;
+    }
+
+    if (!isAuthenticated) {
+      const localProfile = getGuestProfilePayload();
+      setMovies(localProfile.history.filter((m: any) => matchesListType(m.action, listType)) as Movie[]);
+      setLoading(false);
+      return;
+    }
+
     fetchWithUser(`/api/profile?t=${Date.now()}`)
       .then((res) => {
         if (!res.ok) {
@@ -209,19 +239,26 @@ export default function MovieListView({ listType, onBack }: { listType: 'Watched
         console.error("MovieListView fetch error:", err);
         setLoading(false);
       });
-  }, [listType]);
+  }, [listType, isAuthenticated, isAuthLoading, isSyncingGuest]);
 
   useEffect(() => {
     fetchList();
     window.addEventListener('watchit:swipes-updated', fetchList);
+    window.addEventListener('watchit:guest-synced', fetchList);
     return () => {
       window.removeEventListener('watchit:swipes-updated', fetchList);
+      window.removeEventListener('watchit:guest-synced', fetchList);
     };
   }, [fetchList]);
 
   const handleRemove = (movieId: string) => {
     setMovies(prev => prev.filter(m => m.id !== movieId));
     handleCloseMovie();
+
+    if (!isAuthenticated) {
+      removeGuestSwipe(movieId);
+      return;
+    }
 
     enqueueSwipeMutation(movieId, async (seq) => {
       try {
@@ -252,6 +289,11 @@ export default function MovieListView({ listType, onBack }: { listType: 'Watched
       setMovies(prev => prev.map(m => m.id === movieId ? { ...m, action: 'Watched' } : m));
     }
     handleCloseMovie();
+
+    if (!isAuthenticated) {
+      updateGuestSwipeAction(movieId, 'Watched');
+      return;
+    }
 
     enqueueSwipeMutation(movieId, async (seq) => {
       try {
@@ -284,6 +326,11 @@ export default function MovieListView({ listType, onBack }: { listType: 'Watched
       setMovies(prev => prev.filter(m => m.id !== movieId));
     }
     handleCloseMovie();
+
+    if (!isAuthenticated) {
+      updateGuestSwipeAction(movieId, 'Watchlist');
+      return;
+    }
 
     enqueueSwipeMutation(movieId, async (seq) => {
       try {

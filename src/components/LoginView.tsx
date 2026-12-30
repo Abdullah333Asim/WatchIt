@@ -47,8 +47,12 @@ function PosterColumn({
 
 export default function LoginView({
   pendingRoomCode = null,
+  onAuthSuccess,
+  onNavigateHome,
 }: {
   pendingRoomCode?: string | null;
+  onAuthSuccess?: () => void;
+  onNavigateHome?: () => void;
 }) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
@@ -119,7 +123,11 @@ export default function LoginView({
         throw new Error(data.error || "Authentication failed");
       }
       localStorage.setItem("guest_token", data.token);
-      window.location.reload();
+      if (onAuthSuccess) {
+        onAuthSuccess();
+      } else {
+        window.location.reload();
+      }
     } catch (err: any) {
       setError(err.message || "Authentication failed");
     } finally {
@@ -225,7 +233,7 @@ export default function LoginView({
             >
               <MovieNightIcon className="w-4 h-4 text-[#F5C518] shrink-0 mt-0.5" />
               <span>
-                Sign in or create a guest account to join Movie Night room{" "}
+                Sign in to join Movie Night room{" "}
                 <strong className="font-mono font-semibold text-white tracking-wider">
                   {pendingRoomCode}
                 </strong>
@@ -236,11 +244,11 @@ export default function LoginView({
           {/* Crisp Left-Aligned Header */}
           <div className="mb-7">
             <h1 className="text-2xl font-display font-semibold tracking-tight text-white">
-              {isRegister ? "Create account" : "Sign in"}
+              {isRegister ? "Create guest account" : "Sign in"}
             </h1>
             <p className="text-sm text-white/45 mt-1.5">
               {isRegister
-                ? "Pick a username and password to start tracking."
+                ? "Pick a username and password for your guest account."
                 : "Continue to your watchlist, ratings, and curator."}
             </p>
           </div>
@@ -317,10 +325,10 @@ export default function LoginView({
             >
               {loading
                 ? isRegister
-                  ? "Creating account..."
+                  ? "Creating guest account..."
                   : "Signing in..."
                 : isRegister
-                ? "Create account"
+                ? "Create guest account"
                 : "Sign in"}
             </button>
           </form>
@@ -359,9 +367,20 @@ export default function LoginView({
               }}
               className="text-white font-medium hover:underline underline-offset-4 cursor-pointer focus-visible:outline-2 focus-visible:outline-white/70 rounded-sm"
             >
-              {isRegister ? "Sign in" : "Create account"}
+              {isRegister ? "Sign in" : "Create guest account"}
             </button>
           </p>
+          {onNavigateHome && (
+            <div className="mt-4 text-center">
+              <button
+                type="button"
+                onClick={onNavigateHome}
+                className="text-xs text-white/40 hover:text-white/75 transition-colors cursor-pointer"
+              >
+                &larr; Browse WatchIt without signing in
+              </button>
+            </div>
+          )}
         </motion.div>
       </main>
     </div>

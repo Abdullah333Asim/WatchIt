@@ -3,11 +3,17 @@ import { motion, AnimatePresence } from "motion/react";
 import { ChevronRight, Play, X, Camera, Star, ExternalLink, Film, Loader2, Check, Bookmark, Trash2, Share2, Copy } from "lucide-react";
 import {
   fetchWithUser,
+  fetchOptionalAuth,
   enqueueSwipeMutation,
   getLatestSwipeMutationSeq,
   setLastSwipeOutcome,
 } from "../lib/api";
 import { logout } from "../lib/firebase.ts";
+import {
+  getGuestProfilePayload,
+  removeGuestSwipe,
+  updateGuestSwipeAction,
+} from "../lib/guestStore";
 import { isTvMedia, getMediaType, getTmdbWebUrl, type MediaFilter } from "../lib/media";
 import { usePageMetaOverride } from "../hooks/usePageMeta";
 import WatchProviders from "./WatchProviders";
@@ -19,7 +25,21 @@ const matchesListType = (action: string | undefined | null, type: 'Watched' | 'W
   return action === type;
 };
 
-export default function ProfileView({ onViewList, isActive = true }: { onViewList: (type: 'Watched' | 'Watchlist' | 'Pass') => void; isActive?: boolean }) {
+export default function ProfileView({
+  onViewList,
+  isActive = true,
+  isAuthenticated = false,
+  isAuthLoading = false,
+  isSyncingGuest = false,
+  onOpenSignIn,
+}: {
+  onViewList: (type: 'Watched' | 'Watchlist' | 'Pass') => void;
+  isActive?: boolean;
+  isAuthenticated?: boolean;
+  isAuthLoading?: boolean;
+  isSyncingGuest?: boolean;
+  onOpenSignIn?: () => void;
+}) {
   const [profile, setProfile] = useState<any>(null);
   const [loading, setLoading] = useState(true);
   const [mediaFilter, setMediaFilter] = useState<MediaFilter>('all');
@@ -44,7 +64,7 @@ export default function ProfileView({ onViewList, isActive = true }: { onViewLis
       setIsTrailerLoading(false);
     } else {
       setIsTrailerLoading(true);
-      fetchWithUser(`/api/movies/${selectedMovie.id}/trailer`)
+      fetchOptionalAuth(`/api/movies/${selectedMovie.id}/trailer`)
         .then(res => res.ok ? res.json() : { trailer_key: null })
         .then(data => {
           setCurrentTrailerKey(data?.trailer_key || null);
@@ -81,7 +101,7 @@ export default function ProfileView({ onViewList, isActive = true }: { onViewLis
     setIsCastLoading(true);
 
     // 1. Fetch credits from TMDB endpoint (returns cast, runtime, overview)
-    fetchWithUser(`/api/movies/${selectedMovie.id}/credits`)
+    fetchOptionalAuth(`/api/movies/${selectedMovie.id}/credits`)
       .then(res => res.ok ? res.json() : null)
       .then(data => {
         if (data) {
@@ -105,7 +125,7 @@ export default function ProfileView({ onViewList, isActive = true }: { onViewLis
 
     // 2. Fallback: if selectedMovie is missing synopsis, query direct movie endpoint
     if (!selectedMovie.synopsis || selectedMovie.synopsis === 'No synopsis available.') {
-      fetchWithUser(`/api/movies/${selectedMovie.id}`)
+      fetchOptionalAuth(`/api/movies/${selectedMovie.id}`)
         .then(res => res.ok ? res.json() : null)
         .then(dbMovie => {
           if (dbMovie) {
@@ -170,6 +190,17 @@ export default function ProfileView({ onViewList, isActive = true }: { onViewLis
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const fetchProfileData = () => {
+    if (isAuthLoading || isSyncingGuest) {
+      return;
+    }
+
+    if (!isAuthenticated) {
+      const localProfile = getGuestProfilePayload();
+      setProfile(localProfile);
+      setLoading(false);
+      return;
+    }
+
     fetchWithUser(`/api/profile?t=${Date.now()}`)
       .then(async (res) => {
         if (!res.ok) {
@@ -193,29 +224,40 @@ export default function ProfileView({ onViewList, isActive = true }: { onViewLis
       });
   };
 
+  const fetchProfileDataRef = useRef(fetchProfileData);
   useEffect(() => {
+    fetchProfileDataRef.current = fetchProfileData;
+  });
+
+  useEffect(() => {
+    if (isAuthLoading || isSyncingGuest) {
+      setLoading(true);
+      return;
+    }
     if (isActive) {
       fetchProfileData();
     }
-  }, [isActive]);
+  }, [isActive, isAuthenticated, isAuthLoading, isSyncingGuest]);
 
   useEffect(() => {
-    fetchProfileData();
+    if (!isAuthLoading && !isSyncingGuest) {
+      fetchProfileDataRef.current();
+    }
 
-    const handleFocus = () => fetchProfileData();
+    const handleFocus = () => fetchProfileDataRef.current();
     const handleVisibility = () => {
-      if (document.visibilityState === 'visible') fetchProfileData();
+      if (document.visibilityState === 'visible') fetchProfileDataRef.current();
     };
 
     const handleTabActivated = (e: Event) => {
       const customEvent = e as CustomEvent;
       if (!customEvent.detail || customEvent.detail.tab === 'profile') {
-        fetchProfileData();
+        fetchProfileDataRef.current();
       }
     };
 
     const handleSwipeSaved = () => {
-      fetchProfileData();
+      fetchProfileDataRef.current();
     };
 
     window.addEventListener('focus', handleFocus);
@@ -223,6 +265,9 @@ export default function ProfileView({ onViewList, isActive = true }: { onViewLis
     window.addEventListener('watchit:tab-activated', handleTabActivated);
     window.addEventListener('watchit:swipe-saved', handleSwipeSaved);
     window.addEventListener('watchit:swipes-updated', handleSwipeSaved);
+    window.addEventListener('watchit:sentiment-updated', handleSwipeSaved);
+    window.addEventListener('watchit:guest-synced', handleSwipeSaved);
+    window.addEventListener('storage', handleSwipeSaved);
 
     return () => {
       window.removeEventListener('focus', handleFocus);
@@ -230,8 +275,11 @@ export default function ProfileView({ onViewList, isActive = true }: { onViewLis
       window.removeEventListener('watchit:tab-activated', handleTabActivated);
       window.removeEventListener('watchit:swipe-saved', handleSwipeSaved);
       window.removeEventListener('watchit:swipes-updated', handleSwipeSaved);
+      window.removeEventListener('watchit:sentiment-updated', handleSwipeSaved);
+      window.removeEventListener('watchit:guest-synced', handleSwipeSaved);
+      window.removeEventListener('storage', handleSwipeSaved);
     };
-  }, []);
+  }, [isAuthenticated, isAuthLoading, isSyncingGuest]);
 
   // Listen to popstate to trap back button for Edit Profile mode and movie modal
   useEffect(() => {
@@ -259,7 +307,7 @@ export default function ProfileView({ onViewList, isActive = true }: { onViewLis
 
       // 3. Tab popstate
       if (window.history.state?.tab === 'profile') {
-        fetchProfileData();
+        fetchProfileDataRef.current();
       }
     };
 
@@ -449,6 +497,12 @@ export default function ProfileView({ onViewList, isActive = true }: { onViewLis
     }) : prev);
     handleCloseMovie();
 
+    if (!isAuthenticated) {
+      removeGuestSwipe(movieId);
+      setProfile(getGuestProfilePayload());
+      return;
+    }
+
     enqueueSwipeMutation(movieId, async (seq) => {
       try {
         const res = await fetchWithUser(`/api/swipe/${encodeURIComponent(movieId)}`, { method: 'DELETE' });
@@ -484,6 +538,12 @@ export default function ProfileView({ onViewList, isActive = true }: { onViewLis
       history: prev.history.map((h: any) => (h.movie_id === movieId || h.id === movieId) ? { ...h, action: 'Watched' } : h)
     }) : prev);
     handleCloseMovie();
+
+    if (!isAuthenticated) {
+      updateGuestSwipeAction(movieId, 'Watched');
+      setProfile(getGuestProfilePayload());
+      return;
+    }
 
     enqueueSwipeMutation(movieId, async (seq) => {
       try {
@@ -524,6 +584,12 @@ export default function ProfileView({ onViewList, isActive = true }: { onViewLis
       history: prev.history.map((h: any) => (h.movie_id === movieId || h.id === movieId) ? { ...h, action: 'Watchlist', sentiment: null } : h)
     }) : prev);
     handleCloseMovie();
+
+    if (!isAuthenticated) {
+      updateGuestSwipeAction(movieId, 'Watchlist');
+      setProfile(getGuestProfilePayload());
+      return;
+    }
 
     enqueueSwipeMutation(movieId, async (seq) => {
       try {
@@ -770,6 +836,36 @@ export default function ProfileView({ onViewList, isActive = true }: { onViewLis
 
       {/* Balanced Hero Header */}
       <section className="flex flex-col md:flex-row md:items-center md:justify-between gap-6 mb-7">
+        {!isAuthenticated ? (
+          <div className="text-center md:text-left min-w-0 flex-1">
+            <h1 className="text-2xl md:text-[28px] font-display font-semibold tracking-tight text-white">
+              Your Library
+            </h1>
+            <p className="text-white/45 text-sm mt-1">
+              <span>Saved in this browser</span>
+              {onOpenSignIn && (
+                <>
+                  <span className="mx-1.5 text-white/25" aria-hidden="true">·</span>
+                  <button
+                    type="button"
+                    onClick={onOpenSignIn}
+                    className="group inline-flex items-center gap-0.5 text-white/80 hover:text-white transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-white/70 focus-visible:outline-offset-2 rounded-sm"
+                  >
+                    <span className="underline decoration-white/25 group-hover:decoration-white/65 underline-offset-4">
+                      Sign in to sync &amp; share
+                    </span>
+                    <span
+                      aria-hidden="true"
+                      className="text-white/45 group-hover:text-white group-hover:translate-x-0.5 transition-all"
+                    >
+                      →
+                    </span>
+                  </button>
+                </>
+              )}
+            </p>
+          </div>
+        ) : (
         <div className="flex flex-col sm:flex-row items-center sm:items-start md:items-center gap-5 min-w-0 flex-1">
           <div className="relative shrink-0">
             <div
@@ -966,6 +1062,7 @@ export default function ProfileView({ onViewList, isActive = true }: { onViewLis
             )}
           </div>
         </div>
+        )}
 
         {/* Right-Aligned Monochrome Taste Stats Strip */}
         <div

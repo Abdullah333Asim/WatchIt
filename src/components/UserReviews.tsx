@@ -1,6 +1,6 @@
 import { useState, useEffect } from "react";
 import { Star } from "lucide-react";
-import { fetchWithUser } from "../lib/api";
+import { fetchOptionalAuth } from "../lib/api";
 
 export interface EditorialReview {
   id?: string;
@@ -85,7 +85,7 @@ export default function UserReviews({ movieId }: { movieId: string }) {
 
     const controller = new AbortController();
     setLoading(true);
-    fetchWithUser(`/api/movies/${encodeURIComponent(movieId)}/reviews`, {
+    fetchOptionalAuth(`/api/movies/${encodeURIComponent(movieId)}/reviews`, {
       signal: controller.signal,
     })
       .then((res) => (res.ok ? res.json() : []))

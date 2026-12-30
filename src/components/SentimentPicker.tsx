@@ -2,11 +2,13 @@ import { useId, useRef } from "react";
 import { Heart, Meh, ThumbsDown } from "lucide-react";
 import {
   fetchWithUser,
+  isUserAuthenticated,
   enqueueSwipeMutation,
   getLatestSwipeMutationSeq,
   getLastSwipeOutcome,
   setLastSwipeOutcome,
 } from "../lib/api";
+import { updateGuestSentiment } from "../lib/guestStore";
 
 export type MovieSentiment = "loved" | "meh" | "disliked";
 
@@ -36,6 +38,11 @@ export function saveMovieSentiment(
   sentiment: MovieSentiment | null,
   options?: SaveMovieSentimentOptions
 ): Promise<void> {
+  if (!isUserAuthenticated()) {
+    updateGuestSentiment(movieId, sentiment, options?.movie);
+    return Promise.resolve();
+  }
+
   return enqueueSwipeMutation(movieId, async (seq) => {
     // Yield to any newer swipe or sentiment mutation already queued for this movie
     if (getLatestSwipeMutationSeq(movieId) !== seq) {

@@ -1,14 +1,17 @@
 import { motion, AnimatePresence, LayoutGroup, useReducedMotion } from "motion/react";
-import { MessageSquare, User, Search, Menu, Plus } from "lucide-react";
-import { useState, useEffect, useCallback, lazy, Suspense, ReactNode } from "react";
+import { MessageSquare, User, Search, Menu, Plus, Check } from "lucide-react";
+import { useState, useEffect, useCallback, useRef, lazy, Suspense, ReactNode } from "react";
 import { auth } from "./lib/firebase.ts";
 import { onAuthStateChanged } from "firebase/auth";
 import SwipeView from "./components/SwipeView";
 import MovieNightIcon from "./components/MovieNightIcon";
 import LoginView from "./components/LoginView";
+import ChatGateView from "./components/ChatGateView";
+import SignInModal, { type SignInReason } from "./components/SignInModal";
 import SplashAnimation from "./components/SplashAnimation";
 import LogoAnimation from "./components/LogoAnimation";
 import { usePageMeta, DEFAULT_TITLE, DEFAULT_DESCRIPTION } from "./hooks/usePageMeta";
+import { hasGuestSwipes, syncGuestSwipesToAccount } from "./lib/guestStore";
 import {
   PENDING_ROOM_STORAGE_KEY,
   parseRoomCodeFromPath,
@@ -87,6 +90,32 @@ export default function App() {
   );
   const [isAuthenticated, setIsAuthenticated] = useState<boolean>(false);
   const [isAuthLoading, setIsAuthLoading] = useState(true);
+  const [isSyncingGuest, setIsSyncingGuest] = useState(false);
+  const [syncToast, setSyncToast] = useState<string | null>(null);
+  const [isSignInModalOpen, setIsSignInModalOpen] = useState(false);
+  const [signInReason, setSignInReason] = useState<SignInReason>("header");
+  const [postSignInAction, setPostSignInAction] = useState<"movie-night" | null>(null);
+  const syncToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const openSignInModal = useCallback(
+    (reason: SignInReason = "header", afterSignIn: "movie-night" | null = null) => {
+      setSignInReason(reason);
+      setPostSignInAction(afterSignIn);
+      setIsSignInModalOpen(true);
+    },
+    []
+  );
+
+  const closeSignInModal = useCallback(() => {
+    setIsSignInModalOpen(false);
+    setPostSignInAction(null);
+  }, []);
+
+  const handleAuthSuccess = useCallback(() => {
+    setIsAuthenticated(true);
+    setIsAuthLoading(false);
+    setIsSignInModalOpen(false);
+  }, []);
 
   useEffect(() => {
     const guestToken = localStorage.getItem('guest_token');
@@ -97,10 +126,51 @@ export default function App() {
     }
 
     const unsub = onAuthStateChanged(auth, (user) => {
-      setIsAuthenticated(!!user);
+      const hasSession = Boolean(user || localStorage.getItem('guest_token'));
+      setIsAuthenticated(hasSession);
       setIsAuthLoading(false);
     });
     return unsub;
+  }, []);
+
+  // Auto-sync locally saved guest swipes/watchlist/ratings into the authenticated Neon account on sign-in
+  useEffect(() => {
+    if (isAuthLoading || !isAuthenticated) return;
+    if (!hasGuestSwipes()) return;
+
+    let cancelled = false;
+    setIsSyncingGuest(true);
+
+    syncGuestSwipesToAccount()
+      .then(({ synced }) => {
+        if (cancelled) return;
+        if (synced > 0) {
+          setSyncToast(`Synced ${synced} saved ${synced === 1 ? "title" : "titles"} to your account`);
+          if (syncToastTimerRef.current) clearTimeout(syncToastTimerRef.current);
+          syncToastTimerRef.current = setTimeout(() => {
+            setSyncToast(null);
+            syncToastTimerRef.current = null;
+          }, 2800);
+        }
+      })
+      .catch((err) => {
+        console.error("Failed to sync guest swipes:", err);
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setIsSyncingGuest(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isAuthenticated, isAuthLoading]);
+
+  useEffect(() => {
+    return () => {
+      if (syncToastTimerRef.current) clearTimeout(syncToastTimerRef.current);
+    };
   }, []);
 
   // Persist pending room invite code for logged-out visitors and auto-redirect after sign-in
@@ -182,14 +252,23 @@ export default function App() {
 
   if (publicUsername) {
     return (
-      <Suspense fallback={<ViewFallback fullScreen />}>
-        <PublicProfileView
-          username={publicUsername}
-          isAuthenticated={isAuthenticated}
-          isAuthLoading={isAuthLoading}
-          onNavigateHome={handleNavigateHome}
+      <>
+        <Suspense fallback={<ViewFallback fullScreen />}>
+          <PublicProfileView
+            username={publicUsername}
+            isAuthenticated={isAuthenticated}
+            isAuthLoading={isAuthLoading}
+            onNavigateHome={handleNavigateHome}
+            onOpenSignIn={() => openSignInModal("public-profile")}
+          />
+        </Suspense>
+        <SignInModal
+          isOpen={isSignInModalOpen}
+          reason={signInReason}
+          onClose={closeSignInModal}
+          onAuthSuccess={handleAuthSuccess}
         />
-      </Suspense>
+      </>
     );
   }
 
@@ -198,7 +277,13 @@ export default function App() {
       return <div className="min-h-screen bg-[#0c0b0b]" />;
     }
     if (!isAuthenticated) {
-      return <RoomLoginGate code={activeRoomCode} />;
+      return (
+        <RoomLoginGate
+          code={activeRoomCode}
+          onAuthSuccess={handleAuthSuccess}
+          onNavigateHome={handleNavigateHome}
+        />
+      );
     }
     return (
       <Suspense fallback={<ViewFallback fullScreen />}>
@@ -212,48 +297,77 @@ export default function App() {
     );
   }
 
-  let pendingRoomForLogin: string | null = null;
-  if (!isAuthLoading && !isAuthenticated) {
-    try {
-      const stored = sessionStorage.getItem(PENDING_ROOM_STORAGE_KEY);
-      pendingRoomForLogin = stored ? sanitizeRoomCode(stored) || null : null;
-    } catch {}
-  }
-
   return (
-    <MainAppShell
-      isAuthenticated={isAuthenticated}
-      isAuthLoading={isAuthLoading}
-      showSplash={showSplash}
-      pendingRoomCode={pendingRoomForLogin}
-      onSplashComplete={() => setShowSplash(false)}
-      onEnterRoom={handleEnterRoom}
-    />
+    <>
+      <MainAppShell
+        isAuthenticated={isAuthenticated}
+        isAuthLoading={isAuthLoading}
+        isSyncingGuest={isSyncingGuest}
+        isSignInModalOpen={isSignInModalOpen}
+        postSignInAction={postSignInAction}
+        onClearPostSignInAction={() => setPostSignInAction(null)}
+        onOpenSignIn={openSignInModal}
+        showSplash={showSplash}
+        onSplashComplete={() => setShowSplash(false)}
+        onEnterRoom={handleEnterRoom}
+        syncToast={syncToast}
+      />
+      <SignInModal
+        isOpen={isSignInModalOpen}
+        reason={signInReason}
+        onClose={closeSignInModal}
+        onAuthSuccess={handleAuthSuccess}
+      />
+    </>
   );
 }
 
-function RoomLoginGate({ code }: { code: string }) {
+function RoomLoginGate({
+  code,
+  onAuthSuccess,
+  onNavigateHome,
+}: {
+  code: string;
+  onAuthSuccess: () => void;
+  onNavigateHome: () => void;
+}) {
   usePageMeta(
     "Movie Night | WatchIt",
-    "Sign in or create a guest account to join your WatchIt Movie Night room."
+    "Sign in to join your WatchIt Movie Night room."
   );
-  return <LoginView pendingRoomCode={code} />;
+  return (
+    <LoginView
+      pendingRoomCode={code}
+      onAuthSuccess={onAuthSuccess}
+      onNavigateHome={onNavigateHome}
+    />
+  );
 }
 
 function MainAppShell({
   isAuthenticated,
   isAuthLoading,
+  isSyncingGuest,
+  isSignInModalOpen,
+  postSignInAction,
+  onClearPostSignInAction,
+  onOpenSignIn,
   showSplash,
-  pendingRoomCode,
   onSplashComplete,
   onEnterRoom,
+  syncToast,
 }: {
   isAuthenticated: boolean;
   isAuthLoading: boolean;
+  isSyncingGuest: boolean;
+  isSignInModalOpen: boolean;
+  postSignInAction: "movie-night" | null;
+  onClearPostSignInAction: () => void;
+  onOpenSignIn: (reason?: SignInReason, afterSignIn?: "movie-night" | null) => void;
   showSplash: boolean;
-  pendingRoomCode: string | null;
   onSplashComplete: () => void;
   onEnterRoom: (code: string, initialState: RoomStatePayload) => void;
+  syncToast: string | null;
 }) {
   const [activeTab, setActiveTab] = useState<Tab>(() => {
     const state = window.history.state as HistoryState | null;
@@ -278,13 +392,26 @@ function MainAppShell({
   }, []);
 
   const openMovieNightModal = useCallback(() => {
+    if (!isAuthenticated) {
+      onOpenSignIn("movie-night", "movie-night");
+      return;
+    }
     setHasOpenedMovieNight(true);
     setIsMovieNightModalOpen(true);
-  }, []);
+  }, [isAuthenticated, onOpenSignIn]);
 
-  // Global Quick Search shortcut: Ctrl+K / Cmd+K
+  // If the visitor clicked Movie Night while logged out and then completed Sign In, open Movie Night cleanly after guest sync finishes
   useEffect(() => {
-    if (!isAuthenticated || isAuthLoading) return;
+    if (isAuthenticated && !isAuthLoading && !isSyncingGuest && postSignInAction === "movie-night") {
+      onClearPostSignInAction();
+      setHasOpenedMovieNight(true);
+      setIsMovieNightModalOpen(true);
+    }
+  }, [isAuthenticated, isAuthLoading, isSyncingGuest, postSignInAction, onClearPostSignInAction]);
+
+  // Global Quick Search shortcut: Ctrl+K / Cmd+K (works for both logged-out and authenticated visitors)
+  useEffect(() => {
+    if (isSignInModalOpen) return;
     const handleGlobalKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === "k") {
         e.preventDefault();
@@ -294,7 +421,7 @@ function MainAppShell({
     };
     window.addEventListener("keydown", handleGlobalKeyDown);
     return () => window.removeEventListener("keydown", handleGlobalKeyDown);
-  }, [isAuthenticated, isAuthLoading]);
+  }, [isSignInModalOpen]);
 
   // Sync browser history state for tabs & back/forward navigation
   useEffect(() => {
@@ -349,14 +476,8 @@ function MainAppShell({
     document.documentElement.style.setProperty('--primary-glow', accentColor);
   }, [accentColor]);
 
-  // Dynamic SPA document title & meta description per active view
+  // Dynamic SPA document title & meta description per active view (keep DEFAULT_TITLE on / Swipe view)
   const pageMeta = (() => {
-    if (isAuthLoading || !isAuthenticated) {
-      return {
-        title: DEFAULT_TITLE,
-        description: DEFAULT_DESCRIPTION
-      };
-    }
     switch (activeTab) {
       case "chat":
         return {
@@ -388,8 +509,8 @@ function MainAppShell({
       case "swipe":
       default:
         return {
-          title: "WatchIt | Swipe",
-          description: "Swipe through curated movies and TV shows to discover what to watch next on WatchIt."
+          title: DEFAULT_TITLE,
+          description: DEFAULT_DESCRIPTION
         };
     }
   })();
@@ -397,10 +518,14 @@ function MainAppShell({
   usePageMeta(pageMeta.title, pageMeta.description);
 
   const renderContent = () => {
-    if (isAuthLoading) return null;
-    if (!isAuthenticated) return <LoginView pendingRoomCode={pendingRoomCode} />;
     switch (activeTab) {
       case "chat":
+        if (isAuthLoading) {
+          return <ViewFallback />;
+        }
+        if (!isAuthenticated) {
+          return <ChatGateView onOpenSignIn={() => onOpenSignIn("chat")} />;
+        }
         return (
           <Suspense fallback={<ViewFallback />}>
             <ChatView onSidebarToggle={setIsChatSidebarOpen} />
@@ -410,7 +535,10 @@ function MainAppShell({
         return (
           <SwipeView
             onColorExtracted={setAccentColor}
-            isSearchOpen={isQuickSearchOpen || isMovieNightModalOpen}
+            isSearchOpen={isQuickSearchOpen || isMovieNightModalOpen || isSignInModalOpen}
+            isAuthenticated={isAuthenticated}
+            isAuthLoading={isAuthLoading}
+            isSyncingGuest={isSyncingGuest}
           />
         );
       case "profile":
@@ -418,6 +546,10 @@ function MainAppShell({
           <Suspense fallback={<ViewFallback />}>
             <ProfileView
               isActive={activeTab === 'profile'}
+              isAuthenticated={isAuthenticated}
+              isAuthLoading={isAuthLoading}
+              isSyncingGuest={isSyncingGuest}
+              onOpenSignIn={() => onOpenSignIn("profile")}
               onViewList={(type) => navigateToTab("movies", type)}
             />
           </Suspense>
@@ -427,6 +559,9 @@ function MainAppShell({
           <Suspense fallback={<ViewFallback />}>
             <MovieListView
               listType={movieListType}
+              isAuthenticated={isAuthenticated}
+              isAuthLoading={isAuthLoading}
+              isSyncingGuest={isSyncingGuest}
               onBack={() => {
                 if (window.history.state?.tab === 'movies') {
                   window.history.back();
@@ -439,14 +574,6 @@ function MainAppShell({
         );
     }
   };
-
-  if (isAuthLoading) {
-    return <div className="min-h-screen bg-[#0c0b0b]" />;
-  }
-
-  if (!isAuthenticated) {
-    return <LoginView pendingRoomCode={pendingRoomCode} />;
-  }
 
   return (
     <>
@@ -463,13 +590,33 @@ function MainAppShell({
         }}
       />
 
-      {/* Balanced 3-Column Header: Left controls | Centered Wordmark | Right Search */}
+      {/* Guest Sync Confirmation Micro-Toast */}
+      <AnimatePresence>
+        {syncToast && (
+          <motion.div
+            role="status"
+            aria-live="polite"
+            initial={{ opacity: 0, y: -10, scale: 0.96 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: -8, scale: 0.96 }}
+            transition={{ duration: 0.2 }}
+            className="fixed top-[calc(4.25rem+env(safe-area-inset-top))] left-1/2 -translate-x-1/2 z-[70] pointer-events-none max-w-[90vw]"
+          >
+            <div className="bg-[#161616]/95 md:backdrop-blur-xl border border-white/15 text-white/90 text-xs font-medium px-3.5 py-2 rounded-full shadow-2xl flex items-center gap-2">
+              <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0" aria-hidden="true" />
+              <span className="truncate">{syncToast}</span>
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Balanced 3-Column Header: Left controls | Centered Wordmark | Right Search + Sign In */}
       <header
         id="main-header"
         className={`${activeTab === 'profile' ? 'absolute' : 'fixed'} top-[env(safe-area-inset-top)] w-full bg-transparent grid grid-cols-[1fr_auto_1fr] items-center gap-1.5 px-3 sm:px-6 h-16 z-30 pointer-events-none transition-opacity duration-300 ${isChatSidebarOpen ? 'opacity-0' : 'opacity-100'}`}
       >
         <div className="flex items-center justify-start gap-2 min-w-0">
-          {activeTab === 'chat' && (
+          {activeTab === 'chat' && isAuthenticated && (
             <>
               <button
                 type="button"
@@ -501,7 +648,7 @@ function MainAppShell({
               onClick={openMovieNightModal}
               aria-label="Start or join Movie Night"
               title="Movie Night"
-              className="pointer-events-auto px-2.5 sm:px-3.5 py-1.5 rounded-full bg-white/[0.05] hover:bg-white/10 border border-white/10 hover:border-white/20 text-white/85 hover:text-white inline-flex items-center justify-center gap-1.5 text-[11px] sm:text-xs font-medium whitespace-nowrap shrink-0 transition-all cursor-pointer active:scale-95 focus-visible:outline-2 focus-visible:outline-white/70 focus-visible:outline-offset-2"
+              className="pointer-events-auto h-8 px-2.5 sm:px-3.5 rounded-full bg-white/[0.05] hover:bg-white/10 border border-white/10 hover:border-white/20 text-white/85 hover:text-white inline-flex items-center justify-center gap-1.5 text-[11px] sm:text-xs font-medium whitespace-nowrap shrink-0 transition-all cursor-pointer active:scale-95 focus-visible:outline-2 focus-visible:outline-white/70 focus-visible:outline-offset-2"
             >
               <MovieNightIcon className="w-3.5 h-3.5 text-[#F5C518] shrink-0" />
               <span>Movie Night</span>
@@ -513,7 +660,7 @@ function MainAppShell({
           <LogoAnimation trigger={logoAnimTrigger} className="text-base sm:text-xl" />
         </div>
 
-        <div className="flex items-center justify-end min-w-0">
+        <div className="flex items-center justify-end gap-1.5 sm:gap-2 min-w-0">
           <button
             type="button"
             onClick={openQuickSearch}
@@ -522,11 +669,25 @@ function MainAppShell({
             title="Search movies & TV"
             className={`${
               isChatSidebarOpen ? "pointer-events-none" : "pointer-events-auto"
-            } px-2.5 sm:px-3.5 py-1.5 rounded-full bg-white/[0.05] hover:bg-white/10 border border-white/10 backdrop-blur-md text-white/80 hover:text-white inline-flex items-center justify-center gap-1.5 text-[11px] sm:text-xs font-medium whitespace-nowrap shrink-0 transition-all cursor-pointer active:scale-95 focus-visible:outline-2 focus-visible:outline-white/70 focus-visible:outline-offset-2`}
+            } ${
+              !isAuthLoading && !isAuthenticated
+                ? "h-8 w-8 sm:w-auto sm:px-3.5"
+                : "h-8 px-2.5 sm:px-3.5"
+            } rounded-full bg-white/[0.05] hover:bg-white/10 border border-white/10 backdrop-blur-md text-white/80 hover:text-white inline-flex items-center justify-center gap-1.5 text-[11px] sm:text-xs font-medium whitespace-nowrap shrink-0 transition-all cursor-pointer active:scale-95 focus-visible:outline-2 focus-visible:outline-white/70 focus-visible:outline-offset-2`}
           >
             <Search className="w-3.5 h-3.5 text-white/75 shrink-0" aria-hidden="true" />
-            <span>Search</span>
+            <span className={!isAuthLoading && !isAuthenticated ? "hidden sm:inline" : ""}>Search</span>
           </button>
+
+          {!isAuthLoading && !isAuthenticated && (
+            <button
+              type="button"
+              onClick={() => onOpenSignIn("header")}
+              className="pointer-events-auto h-8 px-3 sm:px-3.5 rounded-full bg-white/[0.92] hover:bg-white border border-white/90 text-black text-[11px] sm:text-xs font-semibold inline-flex items-center justify-center whitespace-nowrap shrink-0 transition-all cursor-pointer active:scale-95 focus-visible:outline-2 focus-visible:outline-white/70 focus-visible:outline-offset-2"
+            >
+              Sign In
+            </button>
+          )}
         </div>
       </header>
 
@@ -591,10 +752,11 @@ function MainAppShell({
           <QuickSearchModal
             isOpen={isQuickSearchOpen}
             onClose={() => setIsQuickSearchOpen(false)}
+            isAuthenticated={isAuthenticated}
           />
         </Suspense>
       )}
-      {hasOpenedMovieNight && (
+      {hasOpenedMovieNight && isAuthenticated && (
         <Suspense fallback={isMovieNightModalOpen ? <ModalFallback /> : null}>
           <MovieNightModal
             isOpen={isMovieNightModalOpen}

@@ -87,8 +87,23 @@ export async function fetchWithUser(url: string, options: RequestInit = {}) {
   return response;
 }
 
+export function isUserAuthenticated(): boolean {
+  if (auth.currentUser) return true;
+  if (typeof localStorage !== "undefined") {
+    try {
+      return Boolean(localStorage.getItem("guest_token"));
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
 export async function fetchOptionalAuth(url: string, options: RequestInit = {}) {
-  let token = localStorage.getItem("guest_token") || "";
+  let token = "";
+  try {
+    token = localStorage.getItem("guest_token") || "";
+  } catch {}
   if (auth.currentUser) {
     try {
       token = await auth.currentUser.getIdToken();
@@ -102,7 +117,27 @@ export async function fetchOptionalAuth(url: string, options: RequestInit = {}) 
     ...(token ? { Authorization: `Bearer ${token}` } : {}),
   };
 
-  return fetch(url, { ...options, headers });
+  const isIdempotentGet = !options.method || options.method.toUpperCase() === "GET";
+  const maxRetries = isIdempotentGet ? GET_503_RETRY_DELAYS_MS.length : 0;
+
+  let response: Response;
+  let attempt = 0;
+
+  while (true) {
+    response = await fetch(url, { ...options, headers });
+
+    if (response.status === 503 && attempt < maxRetries && !options.signal?.aborted) {
+      response.body?.cancel?.().catch(() => {});
+      const delayMs = GET_503_RETRY_DELAYS_MS[attempt];
+      attempt += 1;
+      await sleepWithSignal(delayMs, options.signal);
+      continue;
+    }
+
+    break;
+  }
+
+  return response;
 }
 
 export interface SwipeMutationOutcome {

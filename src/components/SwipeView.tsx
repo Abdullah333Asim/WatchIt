@@ -1,14 +1,20 @@
 import { useState, useEffect, useRef, useCallback, memo } from "react";
 import { motion, useMotionValue, useTransform, useAnimation, AnimatePresence, LayoutGroup, useReducedMotion } from "motion/react";
 import { Star, X, RotateCcw, Play, SlidersHorizontal, Heart, Meh, ThumbsDown, Bookmark, Check, Info, Keyboard, ExternalLink, Film, Loader2 } from "lucide-react";
-import { onAuthStateChanged, type User } from "firebase/auth";
 import { extractDominantColor } from "../lib/color";
 import {
   fetchWithUser,
+  fetchOptionalAuth,
   enqueueSwipeMutation,
   setLastSwipeOutcome,
 } from "../lib/api";
 import { auth } from "../lib/firebase";
+import {
+  saveGuestSwipe,
+  removeGuestSwipe,
+  getGuestExcludedMovieIds,
+  getGuestExcludedIdsForMediaType,
+} from "../lib/guestStore";
 import { isTvMedia, getMediaType, getTmdbWebUrl, type MediaType } from "../lib/media";
 import { usePageMetaOverride } from "../hooks/usePageMeta";
 import WatchProviders from "./WatchProviders";
@@ -68,13 +74,15 @@ const getFiltersKey = (filters: SwipeFilters, mediaType: MediaType): string =>
     minRating: filters.minRating,
   });
 
-const getAuthKey = (user: User | null): string | null => {
-  if (user?.uid) return `firebase:${user.uid}`;
+const getAuthKey = (isAuthenticated: boolean, isAuthLoading: boolean): string | null => {
+  if (isAuthLoading) return null;
+  if (!isAuthenticated) return "local-guest";
+  if (auth.currentUser?.uid) return `firebase:${auth.currentUser.uid}`;
   if (typeof window !== "undefined") {
     const guestToken = localStorage.getItem("guest_token");
     if (guestToken) return `guest:${guestToken}`;
   }
-  return null;
+  return "authenticated";
 };
 
 let cachedMediaType: MediaType = "movie";
@@ -98,12 +106,18 @@ const areFiltersEqual = (a: SwipeFilters, b: SwipeFilters) =>
 export default function SwipeView({
   onColorExtracted,
   isSearchOpen = false,
+  isAuthenticated = false,
+  isAuthLoading = false,
+  isSyncingGuest = false,
 }: {
   onColorExtracted: (color: string) => void;
   isSearchOpen?: boolean;
+  isAuthenticated?: boolean;
+  isAuthLoading?: boolean;
+  isSyncingGuest?: boolean;
 }) {
   const prefersReducedMotion = useReducedMotion();
-  const initialAuthKey = getAuthKey(auth.currentUser);
+  const authUserKey = getAuthKey(isAuthenticated, isAuthLoading);
   const initialMediaType: MediaType = cachedMediaType;
   const initialFilterKey = getFiltersKey(cachedFilters, initialMediaType);
   const hasInitialCache =
@@ -111,11 +125,9 @@ export default function SwipeView({
     cachedMediaType === initialMediaType &&
     cachedFilterKey === initialFilterKey &&
     cachedAuthKey !== null &&
-    cachedAuthKey === initialAuthKey;
+    cachedAuthKey === authUserKey;
 
   const [mediaType, setMediaType] = useState<MediaType>(() => initialMediaType);
-  const [authUserKey, setAuthUserKey] = useState<string | null>(initialAuthKey);
-  const [authResolved, setAuthResolved] = useState<boolean>(initialAuthKey !== null);
   const [movies, setMovies] = useState<Movie[]>(() => (hasInitialCache ? cachedMovies : []));
   const [currentIndex, setCurrentIndex] = useState(() => (hasInitialCache ? cachedCurrentIndex : 0));
   const [loading, setLoading] = useState(() => !hasInitialCache);
@@ -172,18 +184,14 @@ export default function SwipeView({
   const preloadedPostersRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
-    const syncAuth = (user: User | null) => {
-      const nextKey = getAuthKey(user);
-      setAuthUserKey(nextKey);
-      setAuthResolved(true);
+    const handleGuestSynced = () => {
+      cachedAuthKey = null;
+      cachedLastFetchedPage = 0;
+      lastFetchedPageRef.current = 0;
+      setReloadNonce((n) => n + 1);
     };
-    const currentKey = getAuthKey(auth.currentUser);
-    if (currentKey !== null) {
-      setAuthUserKey(currentKey);
-      setAuthResolved(true);
-    }
-    const unsubscribe = onAuthStateChanged(auth, syncAuth);
-    return unsubscribe;
+    window.addEventListener("watchit:guest-synced", handleGuestSynced);
+    return () => window.removeEventListener("watchit:guest-synced", handleGuestSynced);
   }, []);
 
   useEffect(() => {
@@ -274,7 +282,7 @@ export default function SwipeView({
     } else {
       setCurrentTrailerKey(null);
       setIsTrailerLoading(true);
-      fetchWithUser(`/api/movies/${encodeURIComponent(movieId)}/trailer`, {
+      fetchOptionalAuth(`/api/movies/${encodeURIComponent(movieId)}/trailer`, {
         signal: controller.signal,
       })
         .then(res => res.ok ? res.json() : { trailer_key: null })
@@ -293,7 +301,7 @@ export default function SwipeView({
 
     setDetailExtra({});
     setIsCastLoading(true);
-    fetchWithUser(`/api/movies/${encodeURIComponent(movieId)}/credits`, {
+    fetchOptionalAuth(`/api/movies/${encodeURIComponent(movieId)}/credits`, {
       signal: controller.signal,
     })
       .then((res) => (res.ok ? res.json() : null))
@@ -491,16 +499,12 @@ export default function SwipeView({
   }, [currentIndex]);
 
   useEffect(() => {
-    // Wait until authentication is hydrated before requesting /api/movies
-    if (!authUserKey) {
-      if (authResolved) {
-        setLoading(false);
-        setFetchError("Sign in to discover movies.");
-      }
+    // Wait until auth state (and any in-flight guest sync on sign-in) has settled before requesting /api/movies
+    if (!authUserKey || isSyncingGuest) {
       return;
     }
 
-    // Invalidate module-level deck cache if the signed-in user changed in-session
+    // Invalidate module-level deck cache if the active session changed (e.g. guest -> signed-in)
     if (cachedAuthKey !== null && cachedAuthKey !== authUserKey) {
       cachedAuthKey = null;
       moviesRef.current = [];
@@ -555,9 +559,15 @@ export default function SwipeView({
     }
 
     const currentMode = mediaTypeRef.current;
-    const url = buildMoviesQueryUrl(page, activeFiltersRef.current, currentMode);
+    let url = buildMoviesQueryUrl(page, activeFiltersRef.current, currentMode);
+    if (!isAuthenticated) {
+      const localExcludes = getGuestExcludedIdsForMediaType(currentMode, 150);
+      if (localExcludes.length > 0) {
+        url += `&exclude=${encodeURIComponent(localExcludes.join(","))}`;
+      }
+    }
 
-    fetchWithUser(url, { signal: controller.signal })
+    fetchOptionalAuth(url, { signal: controller.signal })
       .then((res) => {
         if (!res.ok) {
           throw new Error(`Failed to fetch ${currentMode === "tv" ? "TV shows" : "movies"} (${res.status})`);
@@ -570,11 +580,13 @@ export default function SwipeView({
           throw new Error("Unexpected deck payload");
         }
 
+        const localExcludedSet = !isAuthenticated ? getGuestExcludedMovieIds() : null;
+
         if (shouldReplace) {
           const seen = new Set<string>();
           const uniqueMovies: Movie[] = [];
           for (const m of data) {
-            if (m?.id && !seen.has(m.id)) {
+            if (m?.id && !seen.has(m.id) && (!localExcludedSet || !localExcludedSet.has(m.id))) {
               seen.add(m.id);
               uniqueMovies.push(m);
             }
@@ -599,7 +611,7 @@ export default function SwipeView({
           const existingIds = new Set(moviesRef.current.map((m) => m.id));
           const newMovies: Movie[] = [];
           for (const m of data) {
-            if (m?.id && !existingIds.has(m.id)) {
+            if (m?.id && !existingIds.has(m.id) && (!localExcludedSet || !localExcludedSet.has(m.id))) {
               newMovies.push(m);
               existingIds.add(m.id);
             }
@@ -655,7 +667,7 @@ export default function SwipeView({
       }
       isFetchingRef.current = false;
     };
-  }, [page, activeFilterKey, mediaType, authUserKey, authResolved, reloadNonce]);
+  }, [page, activeFilterKey, mediaType, authUserKey, isAuthenticated, isSyncingGuest, reloadNonce]);
 
   const showUndoToast = useCallback((title: string) => {
     if (undoToastTimerRef.current) {
@@ -724,35 +736,39 @@ export default function SwipeView({
       setSentimentPrompt(null);
     }
 
-    enqueueSwipeMutation(currentMovie.id, async () => {
-      const sendSwipe = () =>
-        fetchWithUser('/api/swipe', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            movieId: currentMovie.id,
-            action,
-            movie: movieFallback,
-          }),
-        });
+    if (!isAuthenticated) {
+      saveGuestSwipe(currentMovie.id, action, movieFallback);
+    } else {
+      enqueueSwipeMutation(currentMovie.id, async () => {
+        const sendSwipe = () =>
+          fetchWithUser('/api/swipe', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              movieId: currentMovie.id,
+              action,
+              movie: movieFallback,
+            }),
+          });
 
-      try {
-        let res = await sendSwipe();
-        if (res.status === 503) {
-          await new Promise((resolve) => setTimeout(resolve, 800));
-          res = await sendSwipe();
+        try {
+          let res = await sendSwipe();
+          if (res.status === 503) {
+            await new Promise((resolve) => setTimeout(resolve, 800));
+            res = await sendSwipe();
+          }
+          setLastSwipeOutcome(currentMovie.id, { action, ok: res.ok });
+          if (res.ok) {
+            window.dispatchEvent(new CustomEvent('watchit:swipe-saved', { detail: { movieId: currentMovie.id, action } }));
+          } else {
+            console.error(`Swipe request failed (${res.status})`);
+          }
+        } catch (err) {
+          setLastSwipeOutcome(currentMovie.id, { action, ok: false });
+          console.error("Swipe request error:", err);
         }
-        setLastSwipeOutcome(currentMovie.id, { action, ok: res.ok });
-        if (res.ok) {
-          window.dispatchEvent(new CustomEvent('watchit:swipe-saved', { detail: { movieId: currentMovie.id, action } }));
-        } else {
-          console.error(`Swipe request failed (${res.status})`);
-        }
-      } catch (err) {
-        setLastSwipeOutcome(currentMovie.id, { action, ok: false });
-        console.error("Swipe request error:", err);
-      }
-    });
+      });
+    }
 
     const nextIdx = idx + 1;
     cachedCurrentIndex = nextIdx;
@@ -763,7 +779,7 @@ export default function SwipeView({
     if (movies.length - nextIdx <= 6 && !isFetchingRef.current && !cachedExhausted && !fetchError) {
       setPage(p => p + 1);
     }
-  }, [movies, fetchError]);
+  }, [movies, fetchError, isAuthenticated]);
 
   const handleUndo = useCallback(() => {
     if (isSwipingRef.current) return;
@@ -787,6 +803,11 @@ export default function SwipeView({
       sentimentTimerRef.current = null;
     }
     setSentimentPrompt(null);
+
+    if (!isAuthenticated) {
+      removeGuestSwipe(lastEntry.movieId);
+      return;
+    }
 
     // Await any in-flight POST for this movie before sending DELETE so DELETE can never overtake POST
     enqueueSwipeMutation(lastEntry.movieId, async () => {
@@ -812,7 +833,7 @@ export default function SwipeView({
         console.error("Undo swipe request error:", err);
       }
     });
-  }, [showUndoToast]);
+  }, [showUndoToast, isAuthenticated]);
 
   const handleQuickSentiment = useCallback((movieId: string, sentiment: MovieSentiment, movie?: SentimentMovieFallback) => {
     if (sentimentTimerRef.current) {
@@ -906,6 +927,7 @@ export default function SwipeView({
   useEffect(() => {
     if (
       authUserKey &&
+      !isSyncingGuest &&
       !loading &&
       !isFetching &&
       !isExhausted &&
@@ -915,7 +937,7 @@ export default function SwipeView({
     ) {
       setPage(p => p + 1);
     }
-  }, [authUserKey, movies.length, stackMovies.length, loading, isFetching, isExhausted, fetchError]);
+  }, [authUserKey, isSyncingGuest, movies.length, stackMovies.length, loading, isFetching, isExhausted, fetchError]);
 
   const isLoadingDeck = loading || (stackMovies.length === 0 && isFetching);
   const isErrorDeck = !isLoadingDeck && stackMovies.length === 0 && Boolean(fetchError);
