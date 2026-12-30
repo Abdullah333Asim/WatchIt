@@ -2,7 +2,7 @@
 
 A personal movie and TV discovery web app built as an installable PWA. Swipe through titles, track what you watch, ask an AI assistant for tailored picks, share your watchlist, or match on something to watch with friends.
 
-**Live:** [watchit-ai.vercel.app](https://watchit-ai.vercel.app/)
+**Live:** [watch-it.dev](https://watch-it.dev/)
 
 ## Features
 
