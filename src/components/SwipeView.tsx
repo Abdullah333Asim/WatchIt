@@ -945,7 +945,7 @@ export default function SwipeView({
 
   return (
     <div className="relative max-w-md mx-auto px-6 pt-2 h-[calc(100dvh-160px-env(safe-area-inset-top)-env(safe-area-inset-bottom))] md:h-[calc(100dvh-168px)] flex flex-col justify-between overflow-visible">
-      <h1 className="sr-only">Swipe & Discover AI Movie Recommendations</h1>
+      <h1 className="sr-only">WatchIt — Free AI Movie &amp; TV Discovery &amp; Swipe Deck</h1>
 
       {/* Adaptive Ambient Backdrop: lightweight static radial gradient on mobile, GPU-composited pre-scaled blur on desktop */}
       <div

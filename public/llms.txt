@@ -1,0 +1,19 @@
+# WatchIt
+
+> WatchIt is a free, installable movie and TV discovery web app (PWA) at https://watch-it.dev that lets visitors swipe through curated films and series instantly with no sign-up required, search titles, inspect trailers and streaming options, chat with a taste-aware AI assistant, and match on what to watch with friends.
+
+## Core Features
+
+- **Instant Local-First Swipe Deck:** Browse popular and filtered movies and TV shows immediately on `/` without creating an account. Watchlist, Watched (Loved, Meh, Disliked), and Not Watched choices persist in `localStorage` and sync automatically on sign-in.
+- **Filters & Quick Search:** Filter the swipe deck by genre, decade/era, runtime (movies), and minimum rating, or press `Ctrl+K` / `Cmd+K` to search movies and TV shows from TMDB.
+- **Trailers, Cast, Reviews & Streaming Availability:** Open any title to view synopses, main cast, user reviews, YouTube trailers, IMDb/TMDb links, and regional streaming, rent, and buy providers via TMDB.
+- **Taste-Aware AI Chat (Sign-In Required):** Multi-thread AI recommendations powered by Google Gemini using your watched history, ratings, and watchlist, returning interactive movie cards with one-tap watchlist logging.
+- **Movie Night Rooms (Sign-In Required):** Create or join shared 6-character rooms (`/room/:code`) to swipe the same deck with friends and get notified when everyone matches on a title.
+- **Public Watchlists & Profiles:** Opt-in shareable profile links at `/u/:username` displaying Watchlist, Loved, and Watched collections publicly.
+- **Installable PWA:** Works across desktop and mobile browsers with offline shell caching.
+
+## Key Links
+
+- [WatchIt App](https://watch-it.dev/)
+- [Sitemap](https://watch-it.dev/sitemap.xml)
+- [Source Code (GitHub)](https://github.com/Abdullah333Asim/WatchIt)

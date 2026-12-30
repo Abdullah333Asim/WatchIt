@@ -213,12 +213,12 @@ export default function SignInModal({
         {/* Header */}
         <div className="flex items-start justify-between gap-3 mb-5">
           <div>
-            <h1
+            <h2
               id={titleId}
               className="text-xl font-display font-semibold tracking-tight text-white"
             >
               {isRegister ? "Create guest account" : "Sign in"}
-            </h1>
+            </h2>
             <p className="text-xs text-white/45 mt-1 leading-relaxed">
               {getReasonCopy(reason, isRegister)}
             </p>

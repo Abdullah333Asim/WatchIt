@@ -50,8 +50,8 @@ export default defineConfig(() => {
           clientsClaim: true,
           skipWaiting: true,
           navigateFallback: '/index.html',
-          // Never serve the SPA shell for backend API calls.
-          navigateFallbackDenylist: [/^\/api/, /^\/__/],
+          // Never serve the SPA shell for backend API calls or static crawler files.
+          navigateFallbackDenylist: [/^\/api/, /^\/__/, /^\/(robots\.txt|sitemap\.xml|llms\.txt)$/],
           runtimeCaching: [
             {
               // Workbox tests RegExp urlPatterns against the full url.href (https://host/api/...),

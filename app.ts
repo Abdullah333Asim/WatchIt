@@ -2662,8 +2662,8 @@ if (!process.env.VERCEL) {
         },
       }));
       app.get("*", (req, res) => {
-        // Never let the SPA catch-all swallow API routes or missing PWA assets.
-        if (req.path.startsWith("/api/") || /^\/(sw\.js|registerSW\.js|manifest\.webmanifest|workbox-[^/]+\.js)$/.test(req.path)) {
+        // Never let the SPA catch-all swallow API routes or static crawler / PWA assets.
+        if (req.path.startsWith("/api/") || /^\/(sw\.js|registerSW\.js|manifest\.webmanifest|workbox-[^/]+\.js|robots\.txt|sitemap\.xml|llms\.txt)$/.test(req.path)) {
           return res.status(404).end();
         }
         res.sendFile(path.join(distPath, "index.html"));

@@ -3809,7 +3809,7 @@ if (!process.env.VERCEL) {
         }
       }));
       app.get("*", (req, res) => {
-        if (req.path.startsWith("/api/") || /^\/(sw\.js|registerSW\.js|manifest\.webmanifest|workbox-[^/]+\.js)$/.test(req.path)) {
+        if (req.path.startsWith("/api/") || /^\/(sw\.js|registerSW\.js|manifest\.webmanifest|workbox-[^/]+\.js|robots\.txt|sitemap\.xml|llms\.txt)$/.test(req.path)) {
           return res.status(404).end();
         }
         res.sendFile(path.join(distPath, "index.html"));
